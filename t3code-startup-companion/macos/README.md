@@ -1,28 +1,8 @@
-# T3 Code 启动动画伴侣（macOS）
+# T3 Code 启动伴侣 · macOS 1.5.0
 
-独立的 Swift / AppKit 菜单栏应用。T3 Code 启动并显示前台窗口时，按原画幅播放包内的启动视频。右上角可以跳过，切换应用时视频会收起。应用遵循 macOS 的「减少动态效果」设置。如果包内没有可播放的视频，会使用约 2.2 秒的蓝紫双刃动画。
-
-## 使用
-
-1. 解压 `T3CodeStartupCompanion-macOS.zip`，打开 `T3 Code Startup Companion.app`。菜单栏会出现星光图标。
-2. 启动 T3 Code。如果 T3 Code 已打开，先让它处于前台，再选星光菜单中的「在 T3 Code 窗口预览」，无需重启。
-3. 星光菜单中的「播放动画声音」可以开关视频原声。选择「退出启动动画伴侣」即可停用。
-
-应用支持 macOS 13 及以上，包含 Apple 芯片和 Intel 两种架构。安装包使用本机临时签名，面向本机运行。默认监听 T3 Code Beta 已验证的应用标识 `com.t3tools.t3code`。其它发行版若使用不同标识，可以从终端传入对应的 `--bundle-id`。
-
-```bash
-open -a "/path/to/T3 Code Startup Companion.app" --args --bundle-id com.example.t3code
-```
-
-伴侣通过 WindowServer 的窗口位置和应用标识放置独立覆盖窗口。运行无需管理员权限、辅助功能权限或录屏权限，也无需联网。启动后 25 秒内出现前台窗口才会自动播放。只想预览时，可以直接使用菜单栏命令。
-
-## 构建与演示视频
-
-从包含 `macos/` 的项目目录运行以下命令。构建需要 Xcode 命令行工具。`build.sh` 默认打包仓库中的 `macos/Media/Startup.mp4`。也可以传入另一个本地 MP4 文件。
-
-```bash
-bash macos/build.sh
-bash macos/build.sh "/path/to/startup.mp4"
-```
-
-产物在 `macos/dist/`。旧版内置双刃动画的 7 秒演示仍可用 `bash macos/render-demo.sh` 生成，需要 ffmpeg。
+- 将压缩包内的应用移动到「应用程序」，退出旧伴侣后启动新版本。独立应用，不修改 T3 Code。
+- 菜单栏使用同一张猫娘图标。点开菜单可打开「设置」、开启「登录时启动」、创建桌面快捷方式，或检查程序更新。开机启动默认不自动注册。
+- 「设置 → 更新源」接受 HTTPS 发布目录或已挂载的文件夹绝对路径，留空关闭。配置后启动时及每小时检查，有新版本时菜单栏会出现 ↑，从菜单选择更新并确认后才下载、替换和重启伴侣。
+- 发布目录提供 `macos.json`、`macos.json.sig`（RSA PKCS#1 v1.5 SHA-256 原始签名字节）和清单引用的版本 ZIP。新版本需大于已装版本，清单经嵌入公钥验证、ZIP 经 SHA-256 校验、应用需通过代码签名完整性检查。
+- 伴侣放在本地当前用户可写目录时方可自更新；系统设置若要求批准登录项，请在「通用 → 登录项与扩展」允许。
+- 打包：`bash build.sh [path/to/startup.mp4]`。默认使用 `Media/Startup.mp4`；应用为原生 arm64/x86_64 通用包，需 macOS 13+。图标源文件变动后用 `bash mkicons.sh`（需 Pillow）再打包。

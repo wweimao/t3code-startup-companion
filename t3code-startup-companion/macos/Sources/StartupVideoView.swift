@@ -11,12 +11,14 @@ final class StartupVideoView: NSView {
 
     private let player: AVPlayer
     private let videoLayer: AVPlayerLayer
+    private let loops: Bool
     private var reachedEnd = false
     private var failed = false
     private var lastProgress = ProcessInfo.processInfo.systemUptime
     private var lastPosition = CMTime.zero
 
-    init(frame: CGRect, url: URL, isMuted: Bool) {
+    init(frame: CGRect, url: URL, isMuted: Bool, loops: Bool = false) {
+        self.loops = loops
         let item = AVPlayerItem(url: url)
         player = AVPlayer(playerItem: item)
         player.isMuted = isMuted
@@ -55,7 +57,7 @@ final class StartupVideoView: NSView {
             return .failed
         }
         let position = player.currentTime()
-        if position.isNumeric && position > lastPosition && videoLayer.isReadyForDisplay {
+        if position.isNumeric && CMTimeCompare(position, lastPosition) != 0 && videoLayer.isReadyForDisplay {
             lastPosition = position
             lastProgress = time
         }
@@ -63,7 +65,14 @@ final class StartupVideoView: NSView {
     }
 
     @objc private nonisolated func didReachEnd(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in self?.reachedEnd = true }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.loops {
+                self.lastProgress = ProcessInfo.processInfo.systemUptime
+                self.player.seek(to: .zero)
+                self.player.play()
+            } else { self.reachedEnd = true }
+        }
     }
 
     @objc private nonisolated func didFail(_ notification: Notification) {

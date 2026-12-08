@@ -17,14 +17,15 @@ output_app="$dist/$app_name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$project_dir/Info.plist" "$app/Contents/Info.plist"
 cp "$project_dir/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$project_dir/Resources/StatusIcon.png" "$app/Contents/Resources/StatusIcon.png"
 if [[ -f "$video" ]]; then
     cp "$video" "$app/Contents/Resources/Startup.mp4"
 fi
 
 for arch in arm64 x86_64; do
-    xcrun swiftc -O -target "$arch-apple-macosx13.0" \
+    xcrun swiftc -module-cache-path "${SWIFT_MODULE_CACHE_PATH:-$project_dir/module-cache}" -O -target "$arch-apple-macosx13.0" \
         "$project_dir/Sources/Animation.swift" "$project_dir/Sources/Companion.swift" \
-        "$project_dir/Sources/StartupVideoView.swift" \
+        "$project_dir/Sources/StartupVideoView.swift" "$project_dir/Sources/SoftwareUpdate.swift" \
         -o "$staging/$arch"
 done
 xcrun lipo -create "$staging/arm64" "$staging/x86_64" -output "$app/Contents/MacOS/T3BootCompanion"
