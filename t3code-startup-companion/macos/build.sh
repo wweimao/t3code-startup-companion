@@ -14,10 +14,10 @@ trap 'rm -rf "$staging"' EXIT
 app_name="T3 Code Startup Companion.app"
 app="$staging/$app_name"
 output_app="$dist/$app_name"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$project_dir/Info.plist" "$app/Contents/Info.plist"
+cp "$project_dir/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 if [[ -f "$video" ]]; then
-    mkdir -p "$app/Contents/Resources"
     cp "$video" "$app/Contents/Resources/Startup.mp4"
 fi
 

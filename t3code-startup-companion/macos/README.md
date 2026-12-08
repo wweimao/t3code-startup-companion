@@ -18,7 +18,7 @@ open -a "/path/to/T3 Code Startup Companion.app" --args --bundle-id com.example.
 
 ## 构建与演示视频
 
-从仓库内的 `t3code-startup-companion/` 目录运行以下命令。构建需要 Xcode 命令行工具。`build.sh` 默认将本地的 `macos/Media/Startup.mp4` 封装进应用。也可以指定任意本地 MP4 文件。
+从包含 `macos/` 的项目目录运行以下命令。构建需要 Xcode 命令行工具。`build.sh` 默认打包仓库中的 `macos/Media/Startup.mp4`。也可以传入另一个本地 MP4 文件。
 
 ```bash
 bash macos/build.sh
