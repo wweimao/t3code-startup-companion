@@ -6,6 +6,9 @@
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>disable</ImplicitUsings>
+    <Version>1.5.1</Version>
+    <ApplicationIcon>Companion.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup><EmbeddedResource Include="update-public.pem" LogicalName="Companion.UpdatePublicKey" /><EmbeddedResource Include="Companion.ico" LogicalName="Companion.TrayIcon" /></ItemGroup>
 </Project>
