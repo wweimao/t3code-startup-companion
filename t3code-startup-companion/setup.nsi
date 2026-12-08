@@ -27,10 +27,10 @@ Page components
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
-VIProductVersion "1.5.1.0"
+VIProductVersion "1.6.1.0"
 VIAddVersionKey "ProductName" "T3 Code Startup Companion"
 VIAddVersionKey "FileDescription" "T3 Code Startup Companion x64 Installer"
-VIAddVersionKey "FileVersion" "1.5.1.0"
+VIAddVersionKey "FileVersion" "1.6.1.0"
 VIAddVersionKey "LegalCopyright" "Independent companion; runtime notices included"
 
 !macro RequireClosed
@@ -80,7 +80,7 @@ Section "T3 Code Startup Companion"
   CreateDirectory "$SMPROGRAMS\T3 Code Startup Companion"
   CreateShortCut "$SMPROGRAMS\T3 Code Startup Companion\T3 Code Startup Companion.lnk" "$INSTDIR\T3BootCompanion.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "T3 Code Startup Companion"
-  WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.5.1"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.6.1"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\T3BootCompanion.exe"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

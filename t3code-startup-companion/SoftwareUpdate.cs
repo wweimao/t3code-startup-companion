@@ -9,11 +9,15 @@ using System.Threading.Tasks;
 
 internal static class SoftwareUpdate
 {
-    internal const string VersionText = "1.5.1";
+    internal const string VersionText = "1.6.1";
     const string Manifest = "windows-x64.json";
     static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
     static readonly Version Current = Version.Parse(VersionText);
     internal sealed record Release(string Version, string File, string Sha256);
+
+    static string StagingRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "T3CodeStartupCompanion", "Updates");
 
     internal static string ValidateSource(string value)
     {
@@ -23,6 +27,13 @@ internal static class SoftwareUpdate
         if (Uri.TryCreate(value.TrimEnd('/') + "/", UriKind.Absolute, out var uri) && uri.Scheme == "https"
             && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0) return uri.AbsoluteUri;
         throw new ArgumentException("请输入 HTTPS 目录地址，或本机/NAS 共享目录的完整路径。");
+    }
+
+    static string RequireValidSource(string root)
+    {
+        string normalized = ValidateSource(root);
+        if (normalized.Length == 0) throw new ArgumentException("请先在设置里保存更新目录。");
+        return normalized;
     }
 
     static async Task Copy(string root, string file, Stream output, long limit)
@@ -84,6 +95,7 @@ internal static class SoftwareUpdate
 
     internal static async Task<Release?> Check(string root)
     {
+        root = RequireValidSource(root);
         var body = await Small(root, Manifest, 16384);
         var sig = await Small(root, Manifest + ".sig", 1024);
         return VerifyManifest(body, sig);
@@ -91,7 +103,9 @@ internal static class SoftwareUpdate
 
     internal static async Task<string> Stage(string root, Release release)
     {
-        string dir = Path.Combine(Path.GetTempPath(), "T3Companion-" + Guid.NewGuid().ToString("N"));
+        root = RequireValidSource(root);
+        Directory.CreateDirectory(StagingRoot);
+        string dir = Path.Combine(StagingRoot, "T3Companion-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         string file = Path.Combine(dir, release.File);
         try
@@ -108,6 +122,28 @@ internal static class SoftwareUpdate
             return file;
         }
         catch { try { Directory.Delete(dir, true); } catch { } throw; }
+    }
+
+    internal static void CleanupStaleStaging()
+    {
+        var cutoff = DateTime.UtcNow.AddHours(-24);
+        foreach (var parent in new[] { StagingRoot })
+        {
+            try
+            {
+                if (!Directory.Exists(parent)) continue;
+                foreach (var dir in Directory.EnumerateDirectories(parent, "T3Companion-*"))
+                {
+                    try
+                    {
+                        if (Directory.GetLastWriteTimeUtc(dir) < cutoff)
+                            Directory.Delete(dir, true);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
     }
 
     internal static void RunInstaller(string file)

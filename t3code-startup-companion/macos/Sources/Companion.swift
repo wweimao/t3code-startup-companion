@@ -3,6 +3,11 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 @MainActor
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
 private final class AnimationView: NSView {
     var time = 0.0 {
         didSet { needsDisplay = true }
@@ -136,9 +141,18 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     private var updateBusy = false
     private var notifiedVersion: String?
     private var updateItem: NSMenuItem?
-    private var loginButton: NSButton?
+    private var loginSwitch: NSSwitch?
+    private var loginSubtitle: NSTextField?
+    private var soundSwitch: NSSwitch?
+    private var motionSwitch: NSSwitch?
+    private var backgroundSwitch: NSSwitch?
+    private var alphaSlider: NSSlider?
+    private var alphaValueLabel: NSTextField?
+    private var introStatusLabel: NSTextField?
+    private var bgStatusLabel: NSTextField?
+    private var updateSourceLabel: NSTextField?
     private var feed: URL? { SoftwareUpdate.feed(prefs.string(forKey: "UpdateSource") ?? "") }
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0" }
 
     private var background: NSPanel?
     private var backgroundView: StartupVideoView?
@@ -164,11 +178,23 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         guard picker.runModal() == .OK, let input = picker.url else { return }
         let url = location(name)
         guard input.standardizedFileURL != url.standardizedFileURL else { return }
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(contentsOf: input, options: .mappedIfSafe).write(to: url, options: .atomic)
-            closeBackground()
-        } catch { NSAlert(error: error).runModal() }
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let dir = url.deletingLastPathComponent()
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let temp = dir.appendingPathComponent(".\(name)-\(UUID().uuidString).tmp")
+                    defer { try? fm.removeItem(at: temp) }
+                    try fm.copyItem(at: input, to: temp)
+                    _ = try fm.replaceItemAt(url, withItemAt: temp)
+                }.value
+                closeBackground()
+                syncSettings()
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
     }
     private let workspace = NSWorkspace.shared
     private var isMuted: Bool { UserDefaults.standard.bool(forKey: Self.mutePreference) }
@@ -195,27 +221,27 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         }
         item.button?.imagePosition = .imageLeft
         item.button?.toolTip = "T3 Code 启动伴侣"
+
+        // Unified menu bar hierarchy matching Windows tray menu
         let menu = NSMenu()
         let config = menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         config.target = self
-        let preview = NSMenuItem(title: "在 T3 Code 窗口预览", action: #selector(previewAnimation), keyEquivalent: "")
+        let preview = NSMenuItem(title: "预览启动动画", action: #selector(previewAnimation), keyEquivalent: "")
         preview.target = self
         menu.addItem(preview)
-        do {
-            let sound = NSMenuItem(title: "播放动画声音", action: #selector(toggleSound(_:)), keyEquivalent: "")
-            sound.target = self
-            menu.addItem(sound)
-        }
+        let sound = NSMenuItem(title: "播放开屏声音", action: #selector(toggleSound(_:)), keyEquivalent: "")
+        sound.target = self
+        menu.addItem(sound)
         menu.addItem(.separator())
-        let check = menu.addItem(withTitle: "检查程序更新…", action: #selector(checkUpdate), keyEquivalent: "")
+        let check = menu.addItem(withTitle: "检查软件更新…", action: #selector(checkUpdate), keyEquivalent: "")
         check.target = self
         updateItem = check
-        let alias = menu.addItem(withTitle: "创建桌面快捷方式", action: #selector(createDesktopAlias), keyEquivalent: "")
-        alias.target = self
         let login = menu.addItem(withTitle: "登录时启动", action: #selector(toggleLoginMenu), keyEquivalent: "")
         login.target = self
+        let alias = menu.addItem(withTitle: "创建桌面快捷方式", action: #selector(createDesktopAlias), keyEquivalent: "")
+        alias.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出启动动画伴侣", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "退出启动伴侣", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         statusItem = item
         if bgEnabled { scheduleTick() }
@@ -265,14 +291,34 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         changeLogin(enabled: SMAppService.mainApp.status != .enabled && SMAppService.mainApp.status != .requiresApproval)
     }
 
-    @objc private func toggleLoginButton(_ sender: NSButton) { changeLogin(enabled: sender.state == .on) }
+    @objc private func toggleLoginSwitch(_ sender: NSSwitch) { changeLogin(enabled: sender.state == .on) }
 
     private func syncLogin() {
         switch SMAppService.mainApp.status {
-        case .enabled: loginButton?.state = .on
-        case .requiresApproval: loginButton?.state = .mixed
-        default: loginButton?.state = .off
+        case .enabled:
+            loginSwitch?.state = .on
+            loginSubtitle?.stringValue = "随系统静默启动到菜单栏"
+        case .requiresApproval:
+            loginSwitch?.state = .on
+            loginSubtitle?.stringValue = "需在「系统设置 → 登录项与扩展」中允许"
+        default:
+            loginSwitch?.state = .off
+            loginSubtitle?.stringValue = "随系统静默启动到菜单栏"
         }
+    }
+
+    private func syncSettings() {
+        syncLogin()
+        soundSwitch?.state = isMuted ? .off : .on
+        motionSwitch?.state = prefs.bool(forKey: "AllowIntroMotion") ? .on : .off
+        backgroundSwitch?.state = bgEnabled ? .on : .off
+        let pct = Int(round(opacity * 100))
+        alphaSlider?.doubleValue = Double(pct)
+        alphaValueLabel?.stringValue = "\(pct)%"
+        introStatusLabel?.stringValue = clip("Intro") != nil ? "当前：自定义 MP4" : "当前：默认开屏动画"
+        bgStatusLabel?.stringValue = clip("Loop") != nil ? "当前：自定义循环 MP4" : "当前：内置星光背景"
+        let src = (prefs.string(forKey: "UpdateSource") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        updateSourceLabel?.stringValue = src.isEmpty ? "未配置（已关闭自动检查）" : src
     }
 
     private func changeLogin(enabled: Bool) {
@@ -307,8 +353,8 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     @objc private func configureUpdate() {
         NSApp.activate(ignoringOtherApps: true)
         let dialog = NSAlert()
-        dialog.messageText = "程序更新源"
-        dialog.informativeText = "输入发布目录的 HTTPS 地址，或输入已挂载文件夹的绝对路径。留空关闭自动检查。配置后，每小时检查是否有新版；安装前会提示确认。"
+        dialog.messageText = "软件更新源"
+        dialog.informativeText = "输入发布目录的 HTTPS 地址，或已挂载文件夹的绝对路径。留空关闭自动检查。配置后每小时检查新版，安装前会提示确认。"
         let field = NSTextField(string: prefs.string(forKey: "UpdateSource") ?? "")
         field.frame = NSRect(x: 0, y: 0, width: 380, height: 24)
         dialog.accessoryView = field
@@ -323,9 +369,10 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         }
         prefs.set(text, forKey: "UpdateSource")
         notifiedVersion = nil
-        updateItem?.title = "检查程序更新…"
+        updateItem?.title = "检查软件更新…"
         statusItem?.button?.toolTip = "T3 Code 启动伴侣"
         statusItem?.button?.title = ""
+        syncSettings()
         resetUpdateTimer()
     }
 
@@ -347,7 +394,7 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
             do {
                 guard let entry = try await SoftwareUpdate.check(source, current: current) else {
                     if feed == source {
-                        updateItem?.title = "检查程序更新…"
+                        updateItem?.title = "检查软件更新…"
                         statusItem?.button?.title = ""
                         statusItem?.button?.toolTip = "T3 Code 启动伴侣"
                         notifiedVersion = nil
@@ -382,6 +429,9 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
                 configuration.createsNewApplicationInstance = true
                 do {
                     _ = try await workspace.openApplication(at: live, configuration: configuration)
+                    // Explicitly clean up before terminate(), because NSApp.terminate calls exit(0) and skips defer.
+                    SoftwareUpdate.cleanup(staged)
+                    keepBackup = true
                     NSApp.terminate(nil)
                 } catch {
                     do { try SoftwareUpdate.swap(staged, live) }
@@ -461,6 +511,7 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         let muted = !isMuted
         UserDefaults.standard.set(muted, forKey: Self.mutePreference)
         item.state = muted ? .off : .on
+        soundSwitch?.state = muted ? .off : .on
         overlay?.setMuted(muted)
     }
 
@@ -535,61 +586,262 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     @objc private func openSettings() {
         if let settings {
             NSApp.activate(ignoringOtherApps: true)
-            syncLogin()
+            syncSettings()
             settings.makeKeyAndOrderFront(nil)
             return
         }
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 540, height: 565), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 520, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable],
+                              backing: .buffered, defer: false)
         window.title = "T3 Code 启动伴侣 · 设置"
+        window.titlebarAppearsTransparent = false
         window.isReleasedWhenClosed = false
-        let shell = NSView()
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        shell.addSubview(stack)
+        window.backgroundColor = .windowBackgroundColor
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 14
+        root.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(root)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: shell.leadingAnchor, constant: 24),
-            stack.topAnchor.constraint(equalTo: shell.topAnchor, constant: 24)
+            root.topAnchor.constraint(equalTo: doc.topAnchor, constant: 18),
+            root.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 20),
+            root.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -20),
+            root.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -20)
         ])
-        func label(_ text: String, size: CGFloat = 13) {
-            let field = NSTextField(labelWithString: text)
-            field.font = .systemFont(ofSize: size, weight: size > 13 ? .semibold : .regular)
-            stack.addArrangedSubview(field)
+
+        func makeCard() -> (NSBox, NSStackView) {
+            let box = NSBox()
+            box.boxType = .custom
+            box.cornerRadius = 10
+            box.borderWidth = 0.5
+            box.borderColor = .separatorColor
+            box.fillColor = .controlBackgroundColor
+            box.contentViewMargins = .zero
+            box.translatesAutoresizingMaskIntoConstraints = false
+            let stack = NSStackView()
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 0
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            box.contentView = stack
+            return (box, stack)
         }
-        func toggle(_ text: String, _ checked: Bool, _ action: Selector) {
-            let button = NSButton(checkboxWithTitle: text, target: self, action: action)
-            button.state = checked ? .on : .off
-            stack.addArrangedSubview(button)
+
+        func addSection(_ title: String) -> NSStackView {
+            let sectionStack = NSStackView()
+            sectionStack.orientation = .vertical
+            sectionStack.alignment = .leading
+            sectionStack.spacing = 6
+            sectionStack.translatesAutoresizingMaskIntoConstraints = false
+            let heading = NSTextField(labelWithString: title)
+            heading.font = .systemFont(ofSize: 12, weight: .semibold)
+            heading.textColor = .secondaryLabelColor
+            let headingWrap = NSStackView(views: [heading])
+            headingWrap.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 0)
+            let (box, card) = makeCard()
+            sectionStack.addArrangedSubview(headingWrap)
+            sectionStack.addArrangedSubview(box)
+            box.widthAnchor.constraint(equalTo: sectionStack.widthAnchor).isActive = true
+            root.addArrangedSubview(sectionStack)
+            sectionStack.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+            return card
         }
-        func row(_ buttons: [NSButton]) { stack.addArrangedSubview(NSStackView(views: buttons)) }
-        label("T3 Code 启动伴侣", size: 23)
-        label("开屏动画", size: 16)
-        row([NSButton(title: "选择开屏 MP4…", target: self, action: #selector(chooseIntro)),
-             NSButton(title: "恢复默认开屏", target: self, action: #selector(resetIntro))])
-        toggle("播放开屏声音", !isMuted, #selector(changeSound(_:)))
-        toggle("开启「减少动态效果」时，仍在 T3 播放", prefs.bool(forKey: "AllowIntroMotion"), #selector(changeMotion(_:)))
-        label("动态背景", size: 16)
-        toggle("在 T3 前台窗口上显示静音背景", bgEnabled, #selector(changeBackground(_:)))
-        row([NSButton(title: "选择循环 MP4…", target: self, action: #selector(chooseLoop)),
-             NSButton(title: "恢复内置星光", target: self, action: #selector(resetLoop))])
+
+        func addDivider(to card: NSStackView) {
+            let sep = NSBox()
+            sep.boxType = .separator
+            sep.translatesAutoresizingMaskIntoConstraints = false
+            let wrap = NSView()
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            wrap.addSubview(sep)
+            NSLayoutConstraint.activate([
+                sep.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 14),
+                sep.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -14),
+                sep.topAnchor.constraint(equalTo: wrap.topAnchor),
+                sep.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+                wrap.heightAnchor.constraint(equalToConstant: 1)
+            ])
+            card.addArrangedSubview(wrap)
+            wrap.widthAnchor.constraint(equalTo: card.widthAnchor).isActive = true
+        }
+
+        @discardableResult
+        func addRow(to card: NSStackView, title: String, subtitle: String? = nil, trailing: NSView) -> NSTextField? {
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            let textStack = NSStackView()
+            textStack.orientation = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 2
+            textStack.translatesAutoresizingMaskIntoConstraints = false
+            let titleField = NSTextField(labelWithString: title)
+            titleField.font = .systemFont(ofSize: 13)
+            titleField.textColor = .labelColor
+            textStack.addArrangedSubview(titleField)
+            var subField: NSTextField?
+            if let subtitle {
+                let sub = NSTextField(wrappingLabelWithString: subtitle)
+                sub.font = .systemFont(ofSize: 11)
+                sub.textColor = .secondaryLabelColor
+                sub.lineBreakMode = .byTruncatingMiddle
+                textStack.addArrangedSubview(sub)
+                subField = sub
+            }
+            trailing.translatesAutoresizingMaskIntoConstraints = false
+            trailing.setContentHuggingPriority(.required, for: .horizontal)
+            trailing.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addSubview(textStack)
+            row.addSubview(trailing)
+            NSLayoutConstraint.activate([
+                textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+                textStack.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+                textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -12),
+                trailing.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+                trailing.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+            ])
+            card.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: card.widthAnchor).isActive = true
+            return subField
+        }
+
+        func makeSwitch(_ action: Selector) -> NSSwitch {
+            let sw = NSSwitch()
+            sw.controlSize = .small
+            sw.target = self
+            sw.action = action
+            return sw
+        }
+
+        func makeButton(_ title: String, _ action: Selector, primary: Bool = false) -> NSButton {
+            let btn = NSButton(title: title, target: self, action: action)
+            btn.bezelStyle = .rounded
+            btn.controlSize = .regular
+            if primary { btn.keyEquivalent = "\r" }
+            return btn
+        }
+
+        // Header card
+        let (headerBox, headerCard) = makeCard()
+        let headerRow = NSView()
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        let iconView = NSImageView(image: NSApp.applicationIconImage)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        let headText = NSStackView()
+        headText.orientation = .vertical
+        headText.alignment = .leading
+        headText.spacing = 2
+        headText.translatesAutoresizingMaskIntoConstraints = false
+        let headTitle = NSTextField(labelWithString: "T3 Code 启动伴侣")
+        headTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+        let headSub = NSTextField(labelWithString: "独立伴侣，不修改 T3 Code 本体")
+        headSub.font = .systemFont(ofSize: 11.5)
+        headSub.textColor = .secondaryLabelColor
+        headText.addArrangedSubview(headTitle)
+        headText.addArrangedSubview(headSub)
+        let verPill = NSBox()
+        verPill.boxType = .custom
+        verPill.cornerRadius = 9
+        verPill.borderWidth = 0
+        verPill.fillColor = .quaternaryLabelColor
+        verPill.contentViewMargins = NSSize(width: 8, height: 2)
+        verPill.translatesAutoresizingMaskIntoConstraints = false
+        let verLabel = NSTextField(labelWithString: "v" + appVersion)
+        verLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        verLabel.textColor = .secondaryLabelColor
+        verPill.contentView = verLabel
+        headerRow.addSubview(iconView)
+        headerRow.addSubview(headText)
+        headerRow.addSubview(verPill)
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor, constant: 14),
+            iconView.topAnchor.constraint(equalTo: headerRow.topAnchor, constant: 12),
+            iconView.bottomAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: -12),
+            iconView.widthAnchor.constraint(equalToConstant: 40),
+            iconView.heightAnchor.constraint(equalToConstant: 40),
+            headText.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            headText.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            verPill.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor, constant: -14),
+            verPill.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor)
+        ])
+        headerCard.addArrangedSubview(headerRow)
+        headerRow.widthAnchor.constraint(equalTo: headerCard.widthAnchor).isActive = true
+        root.addArrangedSubview(headerBox)
+        headerBox.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
+        // Section 1: Startup Animation
+        let introCard = addSection("启动动画")
+        let introBtns = NSStackView(views: [
+            makeButton("选择 MP4…", #selector(chooseIntro)),
+            makeButton("恢复默认", #selector(resetIntro))
+        ])
+        introBtns.spacing = 6
+        introStatusLabel = addRow(to: introCard, title: "开屏素材", subtitle: "", trailing: introBtns)
+        addDivider(to: introCard)
+        let sSwitch = makeSwitch(#selector(changeSound(_:)))
+        soundSwitch = sSwitch
+        addRow(to: introCard, title: "播放开屏声音", subtitle: "播放开屏视频时保留原声", trailing: sSwitch)
+        addDivider(to: introCard)
+        let mSwitch = makeSwitch(#selector(changeMotion(_:)))
+        motionSwitch = mSwitch
+        addRow(to: introCard, title: "无视系统减少动态效果", subtitle: "开启辅助功能「减少动态效果」时仍在 T3 播放", trailing: mSwitch)
+
+        // Section 2: Dynamic Background
+        let bgCard = addSection("动态背景")
+        let bSwitch = makeSwitch(#selector(changeBackground(_:)))
+        backgroundSwitch = bSwitch
+        addRow(to: bgCard, title: "在 T3 窗口上显示动态背景", subtitle: "静音悬浮且不拦截点击，切回 T3 即可查看", trailing: bSwitch)
+        addDivider(to: bgCard)
+        let bgBtns = NSStackView(views: [
+            makeButton("选择 MP4…", #selector(chooseLoop)),
+            makeButton("恢复内置", #selector(resetLoop))
+        ])
+        bgBtns.spacing = 6
+        bgStatusLabel = addRow(to: bgCard, title: "背景素材", subtitle: "", trailing: bgBtns)
+        addDivider(to: bgCard)
         let slider = NSSlider(value: Double(opacity * 100), minValue: 5, maxValue: 45, target: self, action: #selector(changeAlpha(_:)))
         slider.setAccessibilityLabel("背景不透明度")
-        slider.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        stack.addArrangedSubview(NSStackView(views: [NSTextField(labelWithString:"背景不透明度"), slider]))
-        label("切回 T3 查看效果。开屏预览在菜单栏 ✦ 菜单里。")
-        label("系统集成与程序更新", size: 16)
-        let login = NSButton(checkboxWithTitle: "登录 macOS 时启动伴侣", target: self, action: #selector(toggleLoginButton(_:)))
-        login.allowsMixedState = true
-        loginButton = login
-        syncLogin()
-        stack.addArrangedSubview(login)
-        row([NSButton(title: "创建桌面快捷方式", target: self, action: #selector(createDesktopAlias)),
-             NSButton(title: "检查程序更新…", target: self, action: #selector(checkUpdate)),
-             NSButton(title: "更新源…", target: self, action: #selector(configureUpdate))])
-        label("版本 " + appVersion)
-        window.contentView = shell
+        slider.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        let pctLabel = NSTextField(labelWithString: "\(Int(round(opacity * 100)))%")
+        pctLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        pctLabel.textColor = .secondaryLabelColor
+        pctLabel.alignment = .right
+        pctLabel.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        alphaSlider = slider
+        alphaValueLabel = pctLabel
+        let alphaGroup = NSStackView(views: [slider, pctLabel])
+        alphaGroup.spacing = 8
+        addRow(to: bgCard, title: "背景不透明度", subtitle: "控制动态背景叠加在 T3 上的显色强度", trailing: alphaGroup)
+
+        // Section 3: General & Updates
+        let genCard = addSection("通用与更新")
+        let lSwitch = makeSwitch(#selector(toggleLoginSwitch(_:)))
+        loginSwitch = lSwitch
+        loginSubtitle = addRow(to: genCard, title: "登录 macOS 时自动启动", subtitle: "随系统静默启动到菜单栏", trailing: lSwitch)
+        addDivider(to: genCard)
+        let updateBtns = NSStackView(views: [
+            makeButton("配置…", #selector(configureUpdate)),
+            makeButton("检查更新", #selector(checkUpdate), primary: true)
+        ])
+        updateBtns.spacing = 6
+        updateSourceLabel = addRow(to: genCard, title: "软件更新源", subtitle: "", trailing: updateBtns)
+        addDivider(to: genCard)
+        addRow(to: genCard, title: "桌面快捷方式", subtitle: "在桌面创建伴侣替身，方便快速打开设置", trailing: makeButton("创建替身", #selector(createDesktopAlias)))
+
+        scroll.documentView = doc
+        doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+        window.contentView = scroll
+        syncSettings()
         settings = window
         window.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -602,22 +854,24 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     @objc private func resetLoop() { reset("Loop") }
     private func reset(_ name: String) {
         guard let url = clip(name) else { return }
-        do { try FileManager.default.removeItem(at: url); closeBackground() }
+        do { try FileManager.default.removeItem(at: url); closeBackground(); syncSettings() }
         catch { NSAlert(error: error).runModal() }
     }
-    @objc private func changeSound(_ sender: NSButton) {
+    @objc private func changeSound(_ sender: NSSwitch) {
         prefs.set(sender.state != .on, forKey: Self.mutePreference)
         overlay?.setMuted(isMuted)
     }
-    @objc private func changeMotion(_ sender: NSButton) {
+    @objc private func changeMotion(_ sender: NSSwitch) {
         prefs.set(sender.state == .on, forKey: "AllowIntroMotion")
     }
-    @objc private func changeBackground(_ sender: NSButton) {
+    @objc private func changeBackground(_ sender: NSSwitch) {
         prefs.set(sender.state == .on, forKey: "DynamicBackground")
         if bgEnabled { scheduleTick() } else { closeBackground(); stopTimerIfIdle() }
     }
     @objc private func changeAlpha(_ sender: NSSlider) {
-        prefs.set(sender.doubleValue, forKey: "BackgroundAlpha")
+        let value = round(sender.doubleValue)
+        prefs.set(value, forKey: "BackgroundAlpha")
+        alphaValueLabel?.stringValue = "\(Int(value))%"
         background?.alphaValue = opacity
     }
 

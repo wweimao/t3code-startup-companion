@@ -33,17 +33,32 @@ internal static class Program
         using var showSignal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, @"Local\T3BootCompanion.ShowSettings");
         using var iconStream = typeof(Program).Assembly.GetManifestResourceStream("Companion.TrayIcon")!;
         using var trayIcon = new System.Drawing.Icon(iconStream, Forms.SystemInformation.SmallIconSize);
-        string? explicitName = args.Length == 2 && args[0] == "--exe"
-            ? Path.GetFileNameWithoutExtension(args[1]) : null;
+        string? explicitName = null;
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--exe" && !string.IsNullOrWhiteSpace(args[i + 1]))
+            {
+                explicitName = Path.GetFileNameWithoutExtension(args[i + 1]);
+                break;
+            }
+        }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var menu = new Forms.ContextMenuStrip
+        {
+            ShowImageMargin = true,
+            ShowCheckMargin = true,
+            Font = new System.Drawing.Font("Segoe UI", 9.5f),
+            BackColor = System.Drawing.Color.FromArgb(250, 250, 252),
+            Padding = new Forms.Padding(4, 6, 4, 6),
+            Renderer = new MacTrayRenderer()
+        };
         var icon = new Forms.NotifyIcon
         {
             Icon = trayIcon,
-            Text = "T3 Code 启动动画",
-            ContextMenuStrip = new Forms.ContextMenuStrip(),
+            Text = "T3 Code 启动伴侣",
+            ContextMenuStrip = menu,
             Visible = true
         };
-        var menu = icon.ContextMenuStrip!;
         var mediaDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "T3CodeStartupCompanion", "Media");
         var videoPath = Path.Combine(mediaDir, "Startup.mp4");
         var mutePath = Path.Combine(mediaDir, "Muted");
@@ -56,8 +71,12 @@ internal static class Program
             if (File.Exists(optionsPath)) options = JsonSerializer.Deserialize<PlaybackOptions>(File.ReadAllText(optionsPath)) ?? options;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        try { options.UpdateSource = SoftwareUpdate.ValidateSource(options.UpdateSource ?? ""); }
+        catch (ArgumentException) { options.UpdateSource = ""; }
         options.Opacity = Math.Clamp(options.Opacity, 5, 45);
         Window? settings = null;
+        CheckBox? soundToggle = null;
+        CheckBox? autostartToggle = null;
         Window? background = null;
         nint backgroundTarget = 0;
         nint failedTarget = 0;
@@ -78,19 +97,24 @@ internal static class Program
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { System.Windows.MessageBox.Show(ex.Message, "无法保存设置"); }
         }
-        void ChooseIntro()
+        async void ChooseIntro(Action? onDone = null)
         {
             using var pick = new Forms.OpenFileDialog { Filter = "MP4 视频|*.mp4", CheckFileExists = true };
             if (pick.ShowDialog() != Forms.DialogResult.OK) return;
+            string sourceFile = pick.FileName;
             try
             {
-                Directory.CreateDirectory(mediaDir);
-                if (!string.Equals(Path.GetFullPath(pick.FileName), videoPath, StringComparison.OrdinalIgnoreCase))
+                await System.Threading.Tasks.Task.Run(() =>
                 {
-                    string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".tmp");
-                    try { File.Copy(pick.FileName, pending); File.Move(pending, videoPath, true); }
-                    finally { if (File.Exists(pending)) File.Delete(pending); }
-                }
+                    Directory.CreateDirectory(mediaDir);
+                    if (!string.Equals(Path.GetFullPath(sourceFile), videoPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".tmp");
+                        try { File.Copy(sourceFile, pending); File.Move(pending, videoPath, true); }
+                        finally { if (File.Exists(pending)) File.Delete(pending); }
+                    }
+                });
+                onDone?.Invoke();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { Forms.MessageBox.Show(ex.Message, "无法保存启动视频"); }
@@ -101,58 +125,24 @@ internal static class Program
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { Forms.MessageBox.Show(ex.Message, "无法恢复内置动画"); }
         }
-        menu.Items.Add("选择启动视频（MP4）…", null, (_, _) => ChooseIntro());
-        menu.Items.Add("恢复内置动画", null, (_, _) => ResetIntro());
-        var audio = new Forms.ToolStripMenuItem("播放视频声音") { Checked = !muted };
-        audio.Click += (_, _) =>
-        {
-            try
-            {
-                Directory.CreateDirectory(mediaDir);
-                if (muted) File.Delete(mutePath); else File.WriteAllText(mutePath, "");
-                muted = !muted;
-                audio.Checked = !muted;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            { Forms.MessageBox.Show(ex.Message, "无法保存声音设置"); }
-        };
-        menu.Items.Add(audio);
-        menu.Items.Add("退出启动动画伴侣", null, (_, _) => app.Shutdown());
-        // Track real top-level windows rather than Process.MainWindowHandle, which
-        // can point at a stale or different Electron window in the same process.
-        var seen = new HashSet<(uint, nint)>();
-        var live = new HashSet<(uint, nint)>();
-        var matching = new Dictionary<uint, bool>();
-        Window? overlay = null;
-        nint target = 0;
-        bool initialized = false;
-        bool checking = false;
-        bool ending = false;
-        string? lastNotified = null;
-        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
-        long nextProcessRefresh = 0;
-        timer.Tick += (_, _) => { Scan(); if (showSignal.WaitOne(0)) OpenSettings(); };
-        menu.Items.Insert(0, new Forms.ToolStripMenuItem("预览启动动画", null, (_, _) =>
-        {
-            if (overlay is not null) overlay.Close();
-            ShowOverlay(0);
-        }));
-
-        menu.Items.Insert(0, new Forms.ToolStripMenuItem("设置…", null, (_, _) => OpenSettings()));
-        icon.DoubleClick += (_, _) => OpenSettings();
-
-        void ChooseLoop()
+        async void ChooseLoop(Action? onDone = null)
         {
             using var pick = new Forms.OpenFileDialog { Filter = "MP4 视频|*.mp4", CheckFileExists = true };
             if (pick.ShowDialog() != Forms.DialogResult.OK) return;
+            string sourceFile = pick.FileName;
             background?.Close();
             try
             {
-                Directory.CreateDirectory(mediaDir);
-                if (string.Equals(Path.GetFullPath(pick.FileName), loopPath, StringComparison.OrdinalIgnoreCase)) return;
-                string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".tmp");
-                try { File.Copy(pick.FileName, pending); File.Move(pending, loopPath, true); }
-                finally { if (File.Exists(pending)) File.Delete(pending); }
+                await System.Threading.Tasks.Task.Run(() =>
+                {
+                    Directory.CreateDirectory(mediaDir);
+                    if (string.Equals(Path.GetFullPath(sourceFile), loopPath, StringComparison.OrdinalIgnoreCase)) return;
+                    string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".tmp");
+                    try { File.Copy(sourceFile, pending); File.Move(pending, loopPath, true); }
+                    finally { if (File.Exists(pending)) File.Delete(pending); }
+                });
+                failedTarget = 0;
+                onDone?.Invoke();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { System.Windows.MessageBox.Show(ex.Message, "无法保存背景视频"); }
@@ -168,9 +158,114 @@ internal static class Program
         void SetLaunchAtLogin(bool enabled)
         {
             using var key = Registry.CurrentUser.CreateSubKey(runKey);
-            if (enabled) key.SetValue(runName, $"\"{Environment.ProcessPath}\" --background", RegistryValueKind.String);
+            if (enabled)
+            {
+                if (string.IsNullOrWhiteSpace(Environment.ProcessPath))
+                    throw new InvalidOperationException("无法确定当前程序路径。");
+                key.SetValue(runName, $"\"{Environment.ProcessPath}\" --background", RegistryValueKind.String);
+            }
             else key.DeleteValue(runName, false);
         }
+
+        // Track real top-level windows rather than Process.MainWindowHandle, which
+        // can point at a stale or different Electron window in the same process.
+        var seen = new HashSet<(uint, nint)>();
+        var live = new HashSet<(uint, nint)>();
+        var matching = new Dictionary<uint, bool>();
+        Window? overlay = null;
+        nint target = 0;
+        bool initialized = false;
+        bool checking = false;
+        bool ending = false;
+        string? lastNotified = null;
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+        long nextProcessRefresh = 0;
+
+        void Note(string message)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(mediaDir)!;
+                Directory.CreateDirectory(dir);
+                var path = Path.Combine(dir, "playback.log");
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 262144) File.Move(path, path + ".old", true);
+                File.AppendAllText(path, DateTime.Now.ToString("s") + " " + message + Environment.NewLine);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        void OpenLog()
+        {
+            Note("Log opened");
+            try { Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(mediaDir)!, "playback.log")) { UseShellExecute = true }); }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            { Forms.MessageBox.Show(ex.Message, "无法打开日志"); }
+        }
+
+        // Unified macOS-style tray menu
+        var settingsItem = new Forms.ToolStripMenuItem("设置…");
+        var previewItem = new Forms.ToolStripMenuItem("预览启动动画", null, (_, _) =>
+        {
+            if (overlay is not null) overlay.Close();
+            ShowOverlay(0);
+        });
+        var audioItem = new Forms.ToolStripMenuItem("播放开屏声音") { Checked = !muted };
+        var updateMenuItem = new Forms.ToolStripMenuItem("检查软件更新…");
+        updateMenuItem.Click += (_, _) => CheckUpdate(true);
+        var loginItem = new Forms.ToolStripMenuItem("登录时启动");
+        var logItem = new Forms.ToolStripMenuItem("打开播放日志", null, (_, _) => OpenLog());
+        var quitItem = new Forms.ToolStripMenuItem("退出启动伴侣", null, (_, _) => app.Shutdown());
+        settingsItem.Click += (_, _) => OpenSettings();
+
+        void ToggleAudio()
+        {
+            try
+            {
+                Directory.CreateDirectory(mediaDir);
+                if (muted) File.Delete(mutePath); else File.WriteAllText(mutePath, "");
+                muted = !muted;
+                audioItem.Checked = !muted;
+                if (soundToggle is not null) soundToggle.IsChecked = !muted;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { Forms.MessageBox.Show(ex.Message, "无法保存声音设置"); }
+        }
+        audioItem.Click += (_, _) => ToggleAudio();
+
+        void SyncLoginControls()
+        {
+            try
+            {
+                bool enabled = LaunchAtLogin();
+                loginItem.Checked = enabled;
+                if (autostartToggle is not null) autostartToggle.IsChecked = enabled;
+            }
+            catch (Exception ex)
+            {
+                Note("Login startup read: " + ex.GetType().Name);
+                loginItem.Enabled = false;
+                if (autostartToggle is not null) autostartToggle.IsEnabled = false;
+            }
+        }
+        loginItem.Click += (_, _) =>
+        {
+            try { SetLaunchAtLogin(!LaunchAtLogin()); SyncLoginControls(); }
+            catch (Exception ex) { System.Windows.MessageBox.Show(ex.Message, "无法设置开机启动"); SyncLoginControls(); }
+        };
+        menu.Opening += (_, _) => SyncLoginControls();
+
+        menu.Items.Add(settingsItem);
+        menu.Items.Add(previewItem);
+        menu.Items.Add(audioItem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add(updateMenuItem);
+        menu.Items.Add(loginItem);
+        menu.Items.Add(logItem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add(quitItem);
+        icon.DoubleClick += (_, _) => OpenSettings();
+
         async void CheckUpdate(bool interactive)
         {
             if (checking || ending) return;
@@ -187,17 +282,20 @@ internal static class Program
             try
             {
                 var release = await System.Threading.Tasks.Task.Run(() => SoftwareUpdate.Check(source));
+                if (!string.Equals(options.UpdateSource ?? "", source, StringComparison.Ordinal)) return;
                 if (release is null)
                 {
+                    updateMenuItem.Text = "检查软件更新…";
                     if (interactive) System.Windows.MessageBox.Show("已经是此更新渠道的最新版。", "软件更新");
                     return;
                 }
+                updateMenuItem.Text = $"安装更新 {release.Version}…";
                 if (!interactive)
                 {
                     if (lastNotified != release.Version)
                     {
                         lastNotified = release.Version;
-                        icon.ShowBalloonTip(5000, "T3 启动伴侣有新版", $"版本 {release.Version}。从托盘菜单选择「检查软件更新」。", Forms.ToolTipIcon.Info);
+                        icon.ShowBalloonTip(5000, "T3 启动伴侣有新版", $"版本 {release.Version}。从托盘菜单选择「安装更新 {release.Version}…」。", Forms.ToolTipIcon.Info);
                     }
                     return;
                 }
@@ -205,6 +303,7 @@ internal static class Program
                     "软件更新", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes;
                 if (!shown) return;
                 staged = await System.Threading.Tasks.Task.Run(() => SoftwareUpdate.Stage(source, release));
+                if (!string.Equals(options.UpdateSource ?? "", source, StringComparison.Ordinal)) return;
                 SoftwareUpdate.RunInstaller(staged);
                 handedOff = true;
                 ending = true;
@@ -222,105 +321,225 @@ internal static class Program
                 checking = false;
             }
         }
-        menu.Items.Insert(1, new Forms.ToolStripMenuItem("检查软件更新…", null, (_, _) => CheckUpdate(true)));
         icon.BalloonTipClicked += (_, _) => CheckUpdate(true);
         var updates = new DispatcherTimer { Interval = TimeSpan.FromHours(2) };
         updates.Tick += (_, _) => CheckUpdate(false);
 
         void OpenSettings()
         {
-            if (settings is not null) { settings.Activate(); return; }
+            if (settings is not null)
+            {
+                if (soundToggle is not null) soundToggle.IsChecked = !muted;
+                SyncLoginControls();
+                settings.Activate();
+                return;
+            }
+            var surfaceBrush = new SolidColorBrush(Color.FromRgb(245, 245, 247));
+            var cardBrush = Brushes.White;
+            var borderBrush = new SolidColorBrush(Color.FromRgb(229, 229, 234));
+            var dividerBrush = new SolidColorBrush(Color.FromRgb(236, 236, 240));
+            var primaryText = new SolidColorBrush(Color.FromRgb(29, 29, 31));
+            var secondaryText = new SolidColorBrush(Color.FromRgb(110, 110, 115));
+            var pillBg = new SolidColorBrush(Color.FromRgb(235, 235, 240));
+            var uiFont = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
+            var switchTemplate = (ControlTemplate)XamlReader.Parse(MacSwitchTemplate);
+            var secondaryBtnStyle = (Style)XamlReader.Parse(MacSecondaryButtonStyle);
+            var primaryBtnStyle = (Style)XamlReader.Parse(MacPrimaryButtonStyle);
+
             var window = new Window
             {
-                Title = "T3 Code 启动伴侣 · 设置", Width = 620, Height = 600,
-                MinWidth = 470, MinHeight = 430, WindowStartupLocation = WindowStartupLocation.CenterScreen
+                Title = "T3 Code 启动伴侣 · 设置",
+                Width = 540, Height = 640, MinWidth = 480, MinHeight = 460,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Background = surfaceBrush,
+                FontFamily = uiFont,
+                Foreground = primaryText
             };
-            window.Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(trayIcon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            var iconSource = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(trayIcon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            window.Icon = iconSource;
             settings = window;
-            window.Closed += (_, _) => settings = null;
-            var panel = new StackPanel { Margin = new Thickness(26) };
-            window.Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            void Label(string value, double size, bool heavy = false)
+            window.Closed += (_, _) => { settings = null; soundToggle = null; autostartToggle = null; };
+
+            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 22) };
+            window.Content = new ScrollViewer { Content = root, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+
+            // Header card
+            var headerGrid = new Grid();
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var appImg = new Image { Source = iconSource, Width = 40, Height = 40, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(appImg, 0);
+            var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(new TextBlock { Text = "T3 Code 启动伴侣", FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = primaryText });
+            titleStack.Children.Add(new TextBlock { Text = "独立伴侣，不修改 T3 Code 本体", FontSize = 12, Foreground = secondaryText, Margin = new Thickness(0, 2, 0, 0) });
+            Grid.SetColumn(titleStack, 1);
+            var versionPill = new Border
             {
-                panel.Children.Add(new TextBlock { Text = value, FontSize = size, TextWrapping = TextWrapping.Wrap,
-                    FontWeight = heavy ? FontWeights.SemiBold : FontWeights.Normal, Margin = new Thickness(0, 3, 0, 9) });
-            }
-            void Toggle(string title, bool initial, Action<bool> apply)
-            {
-                var box = new CheckBox { Content = title, IsChecked = initial, Margin = new Thickness(0, 3, 0, 10), FontSize = 14 };
-                box.Click += (_, _) => apply(box.IsChecked == true);
-                panel.Children.Add(box);
-            }
-            WrapPanel Row()
-            {
-                var row = new WrapPanel { Margin = new Thickness(0, 0, 0, 9) };
-                panel.Children.Add(row); return row;
-            }
-            void ActionButton(WrapPanel row, string title, Action action)
-            {
-                var b = new Button { Content = title, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 8, 5) };
-                b.Click += (_, _) => action(); row.Children.Add(b);
-            }
-            Label("T3  /  启动伴侣", 27, true);
-            Label("只在 T3 窗口上播放，不修改 T3 Code 本体。", 13);
-            Label($"常规 · {SoftwareUpdate.VersionText}", 18, true);
-            var autostart = new CheckBox { Content = "登录 Windows 后自动启动伴侣", Margin = new Thickness(0, 3, 0, 10), FontSize = 14 };
-            try { autostart.IsChecked = LaunchAtLogin(); }
-            catch (Exception ex) { Note("Login startup read: " + ex.GetType().Name); autostart.IsEnabled = false; }
-            autostart.Click += (_, _) =>
-            {
-                try { SetLaunchAtLogin(autostart.IsChecked == true); }
-                catch (Exception ex) { autostart.IsChecked = autostart.IsChecked != true; System.Windows.MessageBox.Show(ex.Message, "无法设置开机启动"); }
+                Background = pillBg, CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(9, 3, 9, 3), VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = $"v{SoftwareUpdate.VersionText}", FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = secondaryText }
             };
-            panel.Children.Add(autostart);
-            Label("软件更新目录（支持 HTTPS 或 NAS 共享文件夹；留空关闭）", 13);
-            var sourceInput = new TextBox { Text = options.UpdateSource ?? "", Margin = new Thickness(0,0,0,6) };
-            panel.Children.Add(sourceInput);
-            var updateRow = Row();
-            ActionButton(updateRow, "保存更新目录", () =>
+            Grid.SetColumn(versionPill, 2);
+            headerGrid.Children.Add(appImg);
+            headerGrid.Children.Add(titleStack);
+            headerGrid.Children.Add(versionPill);
+            root.Children.Add(new Border
             {
-                try { options.UpdateSource = SoftwareUpdate.ValidateSource(sourceInput.Text); SaveOptions(); sourceInput.Text = options.UpdateSource; CheckUpdate(false); }
-                catch (Exception ex) { System.Windows.MessageBox.Show(ex.Message, "更新目录无效"); }
+                Background = cardBrush, BorderBrush = borderBrush, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 14, 16, 14),
+                Margin = new Thickness(0, 0, 0, 16), Child = headerGrid
             });
-            ActionButton(updateRow, "检查软件更新", () => CheckUpdate(true));
-            Label("启动动画", 18, true);
-            var introStatus = new TextBlock { Margin = new Thickness(0,0,0,8) };
-            panel.Children.Add(introStatus);
-            void Refresh() => introStatus.Text = File.Exists(videoPath) ? "当前：自定义 MP4" : "当前：内置双刃动画";
-            Refresh();
-            var introRow = Row();
-            ActionButton(introRow, "选择开屏 MP4…", () => { ChooseIntro(); Refresh(); });
-            ActionButton(introRow, "预览", () => { overlay?.Close(); ShowOverlay(0); });
-            ActionButton(introRow, "恢复内置", () => { ResetIntro(); Refresh(); });
-            Toggle("播放开屏原声", !muted, _ => audio.PerformClick());
-            Toggle("Windows 关闭动画时，仍在 T3 播放", options.OverrideMotion, value => { options.OverrideMotion = value; SaveOptions(); });
-            Label("动态背景", 18, true);
-            Toggle("在 T3 窗口上显示静音动态背景", options.Background, value =>
-            { options.Background = value; failedTarget = 0; if (!value) background?.Close(); SaveOptions(); });
-            var strength = new TextBlock { Text = $"不透明度：{options.Opacity}%" };
-            panel.Children.Add(strength);
-            var slider = new Slider { Minimum = 5, Maximum = 45, Value = options.Opacity, TickFrequency = 1, IsSnapToTickEnabled = true,
-                Margin = new Thickness(0, 3, 0, 9) };
-            var saveSlider = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
-            bool pendingSave = false;
-            saveSlider.Tick += (_, _) => { saveSlider.Stop(); pendingSave = false; SaveOptions(); };
-            window.Closed += (_, _) => { saveSlider.Stop(); if (pendingSave) SaveOptions(); };
-            slider.ValueChanged += (_, _) => { options.Opacity = (int)slider.Value; strength.Text = $"不透明度：{options.Opacity}%"; pendingSave = true; saveSlider.Stop(); saveSlider.Start(); };
-            panel.Children.Add(slider);
-            var bgStatus = new TextBlock { Margin = new Thickness(0,0,0,8) };
-            panel.Children.Add(bgStatus);
+
+            StackPanel AddSection(string title)
+            {
+                root.Children.Add(new TextBlock
+                {
+                    Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold,
+                    Foreground = secondaryText, Margin = new Thickness(6, 0, 0, 6)
+                });
+                var body = new StackPanel();
+                root.Children.Add(new Border
+                {
+                    Background = cardBrush, BorderBrush = borderBrush, BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10), Margin = new Thickness(0, 0, 0, 16),
+                    Child = body
+                });
+                return body;
+            }
+            void AddDivider(StackPanel card) =>
+                card.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(16, 0, 16, 0) });
+
+            void AddRow(StackPanel card, string title, string? subtitle, UIElement right, TextBlock? subtitleRef = null)
+            {
+                var row = new Grid { Margin = new Thickness(16, 11, 16, 11) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                left.Children.Add(new TextBlock { Text = title, FontSize = 13.5, Foreground = primaryText });
+                if (subtitleRef is not null)
+                {
+                    subtitleRef.FontSize = 11.5;
+                    subtitleRef.Foreground = secondaryText;
+                    subtitleRef.Margin = new Thickness(0, 2, 0, 0);
+                    subtitleRef.TextWrapping = TextWrapping.Wrap;
+                    left.Children.Add(subtitleRef);
+                }
+                else if (!string.IsNullOrEmpty(subtitle))
+                {
+                    left.Children.Add(new TextBlock { Text = subtitle, FontSize = 11.5, Foreground = secondaryText, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap });
+                }
+                Grid.SetColumn(left, 0);
+                if (right is FrameworkElement fe) fe.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(right, 1);
+                row.Children.Add(left);
+                row.Children.Add(right);
+                card.Children.Add(row);
+            }
+
+            CheckBox MakeSwitch(bool initial, Action<bool> onChanged)
+            {
+                var sw = new CheckBox { IsChecked = initial, Template = switchTemplate, Cursor = System.Windows.Input.Cursors.Hand };
+                sw.Click += (_, _) => onChanged(sw.IsChecked == true);
+                return sw;
+            }
+
+            Button MakeButton(string text, Action action, bool primary = false)
+            {
+                var b = new Button { Content = text, Style = primary ? primaryBtnStyle : secondaryBtnStyle, Margin = new Thickness(6, 0, 0, 0) };
+                b.Click += (_, _) => action();
+                return b;
+            }
+
+            // Section 1: Startup Animation
+            var introCard = AddSection("启动动画");
+            var introStatus = new TextBlock();
+            void RefreshIntro() => introStatus.Text = File.Exists(videoPath) ? "当前：自定义 MP4" : "当前：内置双刃动画";
+            RefreshIntro();
+            var introButtons = new StackPanel { Orientation = Orientation.Horizontal };
+            introButtons.Children.Add(MakeButton("选择 MP4…", () => ChooseIntro(RefreshIntro)));
+            introButtons.Children.Add(MakeButton("预览", () => { overlay?.Close(); ShowOverlay(0); }));
+            introButtons.Children.Add(MakeButton("恢复默认", () => { ResetIntro(); RefreshIntro(); }));
+            AddRow(introCard, "开屏素材", null, introButtons, introStatus);
+            AddDivider(introCard);
+            soundToggle = MakeSwitch(!muted, _ => ToggleAudio());
+            AddRow(introCard, "播放开屏声音", "播放自定义 MP4 时保留原声", soundToggle);
+            AddDivider(introCard);
+            AddRow(introCard, "无视系统减少动态效果", "Windows 关闭动画时仍在 T3 播放",
+                MakeSwitch(options.OverrideMotion, value => { options.OverrideMotion = value; SaveOptions(); }));
+
+            // Section 2: Dynamic Background
+            var bgCard = AddSection("动态背景");
+            AddRow(bgCard, "在 T3 窗口上显示动态背景", "静音悬浮且不拦截点击，其他窗口会正常遮挡",
+                MakeSwitch(options.Background, value => { options.Background = value; failedTarget = 0; if (!value) background?.Close(); SaveOptions(); }));
+            AddDivider(bgCard);
+            var bgStatus = new TextBlock();
             void RefreshBg() => bgStatus.Text = File.Exists(loopPath) ? "当前：自定义循环 MP4" : "当前：内置星光背景";
             RefreshBg();
-            var bgRow = Row();
-            ActionButton(bgRow, "选择循环 MP4…", () => { ChooseLoop(); failedTarget = 0; RefreshBg(); });
-            ActionButton(bgRow, "恢复内置背景", () =>
+            var bgButtons = new StackPanel { Orientation = Orientation.Horizontal };
+            bgButtons.Children.Add(MakeButton("选择 MP4…", () => ChooseLoop(RefreshBg)));
+            bgButtons.Children.Add(MakeButton("恢复内置", () =>
             {
                 background?.Close();
                 try { File.Delete(loopPath); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { System.Windows.MessageBox.Show(ex.Message); }
                 failedTarget = 0; RefreshBg();
+            }));
+            AddRow(bgCard, "背景素材", null, bgButtons, bgStatus);
+            AddDivider(bgCard);
+            var alphaValue = new TextBlock { Text = $"{options.Opacity}%", FontSize = 12.5, Foreground = secondaryText, Width = 34, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var slider = new Slider
+            {
+                Minimum = 5, Maximum = 45, Value = options.Opacity, Width = 150,
+                TickFrequency = 1, IsSnapToTickEnabled = true, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0)
+            };
+            var saveSlider = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            bool pendingSave = false;
+            saveSlider.Tick += (_, _) => { saveSlider.Stop(); pendingSave = false; SaveOptions(); };
+            window.Closed += (_, _) => { saveSlider.Stop(); if (pendingSave) SaveOptions(); };
+            slider.ValueChanged += (_, _) =>
+            {
+                options.Opacity = (int)slider.Value;
+                alphaValue.Text = $"{options.Opacity}%";
+                pendingSave = true; saveSlider.Stop(); saveSlider.Start();
+            };
+            var sliderPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            sliderPanel.Children.Add(slider);
+            sliderPanel.Children.Add(alphaValue);
+            AddRow(bgCard, "背景不透明度", "控制动态背景叠加在 T3 上的显色强度", sliderPanel);
+
+            // Section 3: General & Updates
+            var genCard = AddSection("通用与更新");
+            autostartToggle = MakeSwitch(false, enabled =>
+            {
+                try { SetLaunchAtLogin(enabled); SyncLoginControls(); }
+                catch (Exception ex) { System.Windows.MessageBox.Show(ex.Message, "无法设置开机启动"); SyncLoginControls(); }
             });
-            Label("背景不会接收点击；不需要 T3 获得焦点；其他应用会正常盖住 T3 和背景。", 13);
+            SyncLoginControls();
+            AddRow(genCard, "登录 Windows 时自动启动", "随系统静默启动到托盘", autostartToggle);
+            AddDivider(genCard);
+
+            var updateBlock = new StackPanel { Margin = new Thickness(16, 11, 16, 12) };
+            updateBlock.Children.Add(new TextBlock { Text = "软件更新目录", FontSize = 13.5, Foreground = primaryText });
+            updateBlock.Children.Add(new TextBlock { Text = "支持 HTTPS 目录地址或受信任的本机/NAS 共享目录，留空关闭自动检查", FontSize = 11.5, Foreground = secondaryText, Margin = new Thickness(0, 2, 0, 8), TextWrapping = TextWrapping.Wrap });
+            var sourceInput = new TextBox
+            {
+                Text = options.UpdateSource ?? "", FontSize = 12.5, Padding = new Thickness(8, 5, 8, 5),
+                BorderBrush = borderBrush, BorderThickness = new Thickness(1), Background = new SolidColorBrush(Color.FromRgb(250, 250, 252))
+            };
+            updateBlock.Children.Add(sourceInput);
+            var updateActions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 9, 0, 0) };
+            updateActions.Children.Add(MakeButton("保存目录", () =>
+            {
+                try { options.UpdateSource = SoftwareUpdate.ValidateSource(sourceInput.Text); SaveOptions(); sourceInput.Text = options.UpdateSource; CheckUpdate(false); }
+                catch (Exception ex) { System.Windows.MessageBox.Show(ex.Message, "更新目录无效"); }
+            }));
+            updateActions.Children.Add(MakeButton("检查更新", () => CheckUpdate(true), primary: true));
+            updateBlock.Children.Add(updateActions);
+            genCard.Children.Add(updateBlock);
+            AddDivider(genCard);
+            AddRow(genCard, "诊断日志", "查看启动动画与动态背景的运行记录", MakeButton("打开日志", OpenLog));
+
             window.Show();
         }
 
@@ -383,6 +602,11 @@ internal static class Program
             // SetLayeredWindowAttributes with its UpdateLayeredWindow renderer.
             var handle = new WindowInteropHelper(window).EnsureHandle();
             DisableWindowTransition(handle);
+            HwndSource.FromHwnd(handle)?.AddHook((nint _, int message, nint _, nint _, ref bool handled) =>
+            {
+                if (message == 0x0021) { handled = true; return 3; } // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+                return 0;
+            });
             const int clickThroughFlags = 0x00080020;
             const int noActivateFlags = 0x08000080;
             SetWindowLong(handle, -20, GetWindowLong(handle, -20) | clickThroughFlags | noActivateFlags);
@@ -403,7 +627,7 @@ internal static class Program
                 window.Close();
                 return;
             }
-            if (!PositionLayer(handle, hwnd, out string reason))
+            if (!PositionLayer(handle, hwnd, out string reason, backgroundLayer: true))
             {
                 Note("Background placement failed: " + reason);
                 window.Close();
@@ -447,28 +671,6 @@ internal static class Program
             return matching[pid] = value;
         }
 
-        void Note(string message)
-        {
-            try
-            {
-                var dir = Path.GetDirectoryName(mediaDir)!;
-                Directory.CreateDirectory(dir);
-                var path = Path.Combine(dir, "playback.log");
-                var info = new FileInfo(path);
-                if (info.Exists && info.Length > 262144) File.Move(path, path + ".old", true);
-                File.AppendAllText(path, DateTime.Now.ToString("s") + " " + message + Environment.NewLine);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        }
-
-        menu.Items.Insert(1, new Forms.ToolStripMenuItem("打开播放日志", null, (_, _) =>
-        {
-            Note("Log opened");
-            try { Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(mediaDir)!, "playback.log")) { UseShellExecute = true }); }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-            { Forms.MessageBox.Show(ex.Message, "无法打开日志"); }
-        }));
-
         void Scan()
         {
             if (overlay is not null && target != 0 && !Position(overlay, target)) overlay.Close();
@@ -511,7 +713,7 @@ internal static class Program
             {
                 if (overlay is not null || !options.Background || (candidate != 0 && backgroundTarget != candidate))
                     activeBackground.Close();
-                else if (!PositionLayer(new WindowInteropHelper(activeBackground).Handle, backgroundTarget, out _))
+                else if (!PositionLayer(new WindowInteropHelper(activeBackground).Handle, backgroundTarget, out _, backgroundLayer: true))
                 {
                     if (backgroundMissingSince == 0)
                     {
@@ -578,16 +780,16 @@ internal static class Program
             ((Button)content.FindName("Skip")).Click += (_, _) => { Note("Skip button clicked"); window.Close(); };
             window.SourceInitialized += (_, _) =>
             {
-                if (preview) return;
                 var handle = new WindowInteropHelper(window).Handle;
-                DisableWindowTransition(handle);
-                SetWindowLong(handle, -20, GetWindowLong(handle, -20) | 0x08000000 | 0x80);
                 HwndSource.FromHwnd(handle)?.AddHook((nint _, int message, nint wParam, nint lParam, ref bool handled) =>
                 {
-                    if (message != 0x0021) return 0; // WM_MOUSEACTIVATE
+                    if (preview || message != 0x0021) return 0; // WM_MOUSEACTIVATE
                     handled = true;
                     return 3; // MA_NOACTIVATE: deliver button click without taking focus.
                 });
+                if (preview) return;
+                DisableWindowTransition(handle);
+                SetWindowLong(handle, -20, GetWindowLong(handle, -20) | 0x08000000 | 0x80);
                 Position(window, hwnd);
             };
             void ShowPositioned()
@@ -668,7 +870,26 @@ internal static class Program
             }
         }
 
+        // React on foreground changes with coalesced Render-priority dispatch so
+        // focusing T3 immediately places the background above T3 and leaving T3
+        // immediately demotes it beneath the newly focused window.
+        bool foregroundSyncQueued = false;
+        WinEventProc foregroundHookProc = (_, _, _, _, _, _, _) =>
+        {
+            if (foregroundSyncQueued || background is null || overlay is not null || !options.Background)
+                return;
+            foregroundSyncQueued = true;
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+            {
+                foregroundSyncQueued = false;
+                if (background is { } active && overlay is null && options.Background) Scan();
+            });
+        };
+        nint foregroundHook = SetWinEventHook(0x0003, 0x0003, 0, foregroundHookProc, 0, 0, 0x0002);
+
+        _ = System.Threading.Tasks.Task.Run(SoftwareUpdate.CleanupStaleStaging);
         Scan();
+        timer.Tick += (_, _) => { Scan(); if (showSignal.WaitOne(0)) OpenSettings(); };
         timer.Start();
         app.Dispatcher.BeginInvoke(() =>
         {
@@ -677,7 +898,15 @@ internal static class Program
         });
         updates.Start();
         try { app.Run(); }
-        finally { updates.Stop(); timer.Stop(); icon.Visible = false; icon.Dispose(); }
+        finally
+        {
+            if (foregroundHook != 0) UnhookWinEvent(foregroundHook);
+            GC.KeepAlive(foregroundHookProc);
+            updates.Stop();
+            timer.Stop();
+            icon.Visible = false;
+            icon.Dispose();
+        }
     }
 
     private sealed class PlaybackOptions
@@ -688,6 +917,23 @@ internal static class Program
         public int Opacity { get; set; } = 18;
     }
 
+    private sealed class MacTrayColorTable : Forms.ProfessionalColorTable
+    {
+        public override System.Drawing.Color MenuItemSelected => System.Drawing.Color.FromArgb(232, 240, 254);
+        public override System.Drawing.Color MenuItemBorder => System.Drawing.Color.FromArgb(210, 227, 252);
+        public override System.Drawing.Color ToolStripDropDownBackground => System.Drawing.Color.FromArgb(250, 250, 252);
+        public override System.Drawing.Color ImageMarginGradientBegin => System.Drawing.Color.FromArgb(250, 250, 252);
+        public override System.Drawing.Color ImageMarginGradientMiddle => System.Drawing.Color.FromArgb(250, 250, 252);
+        public override System.Drawing.Color ImageMarginGradientEnd => System.Drawing.Color.FromArgb(250, 250, 252);
+        public override System.Drawing.Color SeparatorDark => System.Drawing.Color.FromArgb(229, 229, 234);
+        public override System.Drawing.Color SeparatorLight => System.Drawing.Color.Transparent;
+        public override System.Drawing.Color MenuBorder => System.Drawing.Color.FromArgb(216, 216, 222);
+    }
+
+    private sealed class MacTrayRenderer : Forms.ToolStripProfessionalRenderer
+    {
+        public MacTrayRenderer() : base(new MacTrayColorTable()) { RoundedEdges = true; }
+    }
 
     private static void Animate(Grid content, string name, double delay, double duration) =>
         ((FrameworkElement)content.FindName(name)).BeginAnimation(UIElement.OpacityProperty,
@@ -697,7 +943,7 @@ internal static class Program
     private static bool Position(Window overlay, nint hwnd) =>
         PositionLayer(new WindowInteropHelper(overlay).Handle, hwnd, out _);
 
-    private static bool PositionLayer(nint layer, nint target, out string reason)
+    private static bool PositionLayer(nint layer, nint target, out string reason, bool backgroundLayer = false)
     {
         if (layer == 0 || !IsWindowVisible(target) || IsIconic(target))
         {
@@ -716,16 +962,54 @@ internal static class Program
             return false;
         }
 
-        // Put the overlay directly above T3, not above the entire desktop.
-        // HWND_TOP is the top of the normal band for our non-topmost window.
-        // An unrelated topmost predecessor must never promote our overlay.
-        nint previous = GetWindow(target, 3); // GW_HWNDPREV
         const uint noActivate = 0x0010;
         const uint noOwnerZOrder = 0x0200;
+        const int exTopmost = 0x00000008;
+        bool isTargetForeground = backgroundLayer && GetForegroundWindow() == target;
+        bool isLayerTopmost = (GetWindowLong(layer, -20) & exTopmost) != 0;
+
+        // When T3 is no longer foreground, immediately demote our layer out of the topmost
+        // band so other apps cleanly cover both T3 and the background.
+        if (!isTargetForeground && isLayerTopmost)
+        {
+            if (!SetWindowPos(layer, (nint)(-2), 0, 0, 0, 0, noActivate | noOwnerZOrder | 0x0001 | 0x0002))
+            {
+                reason = "Background demotion failed: " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            isLayerTopmost = false;
+        }
+
+        // Find the first visible window above target (skipping invisible IME/helper windows).
+        nint previous = GetWindow(target, 3); // GW_HWNDPREV
+        for (int steps = 0; steps < 256 && previous != 0 && previous != layer && !IsWindowVisible(previous); steps++)
+            previous = GetWindow(previous, 3);
+
         uint flags = noActivate | noOwnerZOrder;
-        if (previous == layer) flags |= 0x0004; // already adjacent: SWP_NOZORDER
-        else if (previous != 0 && (GetWindowLong(previous, -20) & 0x00000008) != 0)
-            previous = 0;
+        nint insertAfter = previous;
+        if (isTargetForeground)
+        {
+            // When T3 is the active foreground window, HWND_TOP with SWP_NOACTIVATE can
+            // leave an unowned WS_EX_NOACTIVATE overlay behind T3. Place it at the bottom
+            // of the topmost band (below any existing topmost window, or HWND_TOPMOST)
+            // so it reliably stays above T3 while T3 has focus.
+            if (previous == layer)
+            {
+                if (isLayerTopmost) flags |= 0x0004;
+                else insertAfter = (nint)(-1); // Never try to insert a window after itself.
+            }
+            else if (previous != 0 && (GetWindowLong(previous, -20) & exTopmost) != 0)
+                insertAfter = previous;
+            else
+                insertAfter = (nint)(-1); // HWND_TOPMOST
+        }
+        else
+        {
+            // Put the overlay directly above background T3 and below whatever covers T3.
+            if (previous == layer) flags |= 0x0004; // already adjacent: SWP_NOZORDER
+            else if (previous != 0 && (GetWindowLong(previous, -20) & exTopmost) != 0)
+                insertAfter = 0; // HWND_TOP of normal band
+        }
         if (GetWindowRect(layer, out Rect current))
         {
             if (current.Left == rect.Left && current.Top == rect.Top) flags |= 0x0002; // SWP_NOMOVE
@@ -737,7 +1021,7 @@ internal static class Program
                 return true;
             }
         }
-        if (!SetWindowPos(layer, previous, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, flags))
+        if (!SetWindowPos(layer, insertAfter, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, flags))
         {
             reason = "SetWindowPos Win32 " + Marshal.GetLastWin32Error();
             return false;
@@ -749,6 +1033,7 @@ internal static class Program
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
     private delegate bool EnumWindow(nint hwnd, nint data);
+    private delegate void WinEventProc(nint hook, uint eventType, nint hwnd, int idObject, int idChild, uint thread, uint time);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindow callback, nint data);
     [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
@@ -760,6 +1045,8 @@ internal static class Program
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(nint hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] private static extern int SetWindowLong(nint hwnd, int index, int value);
+    [DllImport("user32.dll")] private static extern nint SetWinEventHook(uint min, uint max, nint module, WinEventProc callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(nint hook);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attr, out Rect rect, int size);
 
     private static void DisableWindowTransition(nint hwnd)
@@ -768,6 +1055,85 @@ internal static class Program
         _ = DwmSetWindowAttribute(hwnd, 3, ref enabled, sizeof(int)); // DWMWA_TRANSITIONS_FORCEDISABLED
     }
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref int value, int size);
+
+    private const string MacSwitchTemplate = """
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="CheckBox">
+  <Border x:Name="Track" Width="38" Height="22" CornerRadius="11" Background="#D1D1D6" SnapsToDevicePixels="True">
+    <Border x:Name="Thumb" Width="18" Height="18" CornerRadius="9" Background="White"
+            HorizontalAlignment="Left" Margin="2,0,0,0">
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="3" ShadowDepth="1" Opacity="0.18"/>
+      </Border.Effect>
+    </Border>
+  </Border>
+  <ControlTemplate.Triggers>
+    <Trigger Property="IsChecked" Value="True">
+      <Setter TargetName="Track" Property="Background" Value="#007AFF"/>
+      <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
+      <Setter TargetName="Thumb" Property="Margin" Value="0,0,2,0"/>
+    </Trigger>
+    <Trigger Property="IsEnabled" Value="False">
+      <Setter TargetName="Track" Property="Opacity" Value="0.45"/>
+    </Trigger>
+  </ControlTemplate.Triggers>
+</ControlTemplate>
+""";
+
+    private const string MacSecondaryButtonStyle = """
+<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="Button">
+  <Setter Property="Foreground" Value="#1D1D1F"/>
+  <Setter Property="FontSize" Value="12"/>
+  <Setter Property="Padding" Value="11,4.5"/>
+  <Setter Property="Cursor" Value="Hand"/>
+  <Setter Property="Template">
+    <Setter.Value>
+      <ControlTemplate TargetType="Button">
+        <Border x:Name="Bg" Background="White" BorderBrush="#D1D1D6" BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="Bg" Property="Background" Value="#F2F2F7"/>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True">
+            <Setter TargetName="Bg" Property="Background" Value="#E5E5EA"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>
+""";
+
+    private const string MacPrimaryButtonStyle = """
+<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="Button">
+  <Setter Property="Foreground" Value="White"/>
+  <Setter Property="FontSize" Value="12"/>
+  <Setter Property="FontWeight" Value="Medium"/>
+  <Setter Property="Padding" Value="12,4.5"/>
+  <Setter Property="Cursor" Value="Hand"/>
+  <Setter Property="Template">
+    <Setter.Value>
+      <ControlTemplate TargetType="Button">
+        <Border x:Name="Bg" Background="#007AFF" CornerRadius="6" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="Bg" Property="Background" Value="#0066D6"/>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True">
+            <Setter TargetName="Bg" Property="Background" Value="#0055B3"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>
+""";
 
     private const string Scene = """
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

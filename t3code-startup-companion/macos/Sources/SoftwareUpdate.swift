@@ -29,24 +29,136 @@ enum SoftwareUpdate {
 
     static func feed(_ text: String) -> URL? {
         if text.hasPrefix("/") { return URL(fileURLWithPath: text, isDirectory: true).standardizedFileURL }
-        guard let parts = URLComponents(string: text), parts.scheme == "https",
+        guard let parts = URLComponents(string: text), parts.scheme?.lowercased() == "https",
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
               parts.query == nil, parts.fragment == nil else { return nil }
         return parts.url
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    private final class StreamFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let maxBytes: Int
+        private let target: URL?
+        private var output: FileHandle?
+        private var buffer = Data()
+        private var total = 0
+        private var failure: Error?
+        private var continuation: CheckedContinuation<Data, Error>?
+
+        init(maxBytes: Int, target: URL?) {
+            self.maxBytes = maxBytes
+            self.target = target
+        }
+
+        func start(_ url: URL, session: URLSession) async throws -> Data {
+            try await withCheckedThrowingContinuation { cont in
+                self.continuation = cont
+                session.dataTask(with: url).resume()
+            }
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? { nil }
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                failure = UpdateError("更新源没有返回文件（请检查地址；不支持重定向）。")
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > Int64(maxBytes) {
+                failure = UpdateError("更新文件超过大小限制。")
+                completionHandler(.cancel)
+                return
+            }
+            if let target {
+                guard FileManager.default.createFile(atPath: target.path, contents: nil) else {
+                    failure = UpdateError("无法创建下载文件。")
+                    completionHandler(.cancel)
+                    return
+                }
+                do {
+                    output = try FileHandle(forWritingTo: target)
+                } catch {
+                    failure = error
+                    completionHandler(.cancel)
+                    return
+                }
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard failure == nil else { return }
+            total += data.count
+            if total > maxBytes {
+                failure = UpdateError("更新文件超过大小限制。")
+                dataTask.cancel()
+                return
+            }
+            if let output {
+                do { try output.write(contentsOf: data) }
+                catch { failure = error; dataTask.cancel() }
+            } else {
+                buffer.append(data)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            try? output?.close()
+            output = nil
+            guard let cont = continuation else { return }
+            continuation = nil
+            if let failure { cont.resume(throwing: failure) }
+            else if let error { cont.resume(throwing: error) }
+            else { cont.resume(returning: target == nil ? buffer : Data()) }
+        }
+    }
+
+    private static func copyLocalRegularFile(_ url: URL, max: Int, into target: URL?) throws -> Data {
+        // Open with O_NOFOLLOW to prevent symlink-following TOCTOU attacks on local/NAS feeds.
+        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+        }
+        guard fd >= 0 else {
+            throw UpdateError("无法读取更新文件（不支持符号链接或文件不可访问）。")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw UpdateError("更新源必须是普通文件，未安装。")
+        }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var output: FileHandle?
+        if let target {
+            guard FileManager.default.createFile(atPath: target.path, contents: nil) else {
+                throw UpdateError("无法创建下载文件。")
+            }
+            output = try FileHandle(forWritingTo: target)
+        }
+        defer { try? output?.close() }
+        var result = Data()
+        var total = 0
+        while let chunk = try input.read(upToCount: 128 * 1024), !chunk.isEmpty {
+            total += chunk.count
+            guard total <= max else { throw UpdateError("更新文件超过大小限制。") }
+            if let output { try output.write(contentsOf: chunk) }
+            else { result.append(chunk) }
+        }
+        return result
     }
 
     private static func fetch(_ url: URL, max: Int, into target: URL? = nil) async throws -> Data {
         if url.isFileURL {
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? max + 1
-            guard size <= max else { throw UpdateError("更新文件超过大小限制。") }
-            if let target { try FileManager.default.copyItem(at: url, to: target); return Data() }
-            return try Data(contentsOf: url)
+            return try await Task.detached(priority: .userInitiated) {
+                try copyLocalRegularFile(url, max: max, into: target)
+            }.value
         }
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -55,29 +167,10 @@ enum SoftwareUpdate {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 120
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        let fetcher = StreamFetcher(maxBytes: max, target: target)
+        let session = URLSession(configuration: config, delegate: fetcher, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (bytes, response) = try await session.bytes(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdateError("更新源没有返回文件（请检查地址；不支持重定向）。")
-        }
-        guard response.expectedContentLength <= Int64(max) else { throw UpdateError("更新文件超过大小限制。") }
-        var output: FileHandle?
-        if let target {
-            guard FileManager.default.createFile(atPath: target.path, contents: nil) else { throw UpdateError("无法创建下载文件。") }
-            output = try FileHandle(forWritingTo: target)
-        }
-        defer { try? output?.close() }
-        var buffer = Data()
-        var count = 0
-        for try await byte in bytes {
-            count += 1
-            guard count <= max else { throw UpdateError("更新文件超过大小限制。") }
-            buffer.append(byte)
-            if buffer.count >= 128 * 1024, let output { try output.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true) }
-        }
-        if let output { try output.write(contentsOf: buffer); return Data() }
-        return buffer
+        return try await fetcher.start(url, session: session)
     }
 
     static func verify(_ manifest: Data, signature: Data) throws -> UpdateManifest {
