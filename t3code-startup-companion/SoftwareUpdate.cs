@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 
 internal static class SoftwareUpdate
 {
-    internal const string VersionText = "1.6.1";
+    internal const string VersionText = "1.6.4";
     const string Manifest = "windows-x64.json";
     static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
     static readonly Version Current = Version.Parse(VersionText);

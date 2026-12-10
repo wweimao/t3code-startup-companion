@@ -64,6 +64,16 @@ internal static class Program
         var mutePath = Path.Combine(mediaDir, "Muted");
         bool muted = File.Exists(mutePath);
         string loopPath = Path.Combine(mediaDir, "Loop.mp4");
+        string optimizedLoopPath = Path.Combine(mediaDir, "Loop.Light.mp4");
+        var loopShutdown = new System.Threading.CancellationTokenSource();
+        app.Exit += (_, _) => loopShutdown.Cancel();
+        bool optimizingLoop = false;
+        bool importingLoop = false;
+        bool lightPlaybackFailed = false;
+
+        bool HasLightLoop() => File.Exists(loopPath) && File.Exists(optimizedLoopPath) &&
+            File.GetLastWriteTimeUtc(optimizedLoopPath) >= File.GetLastWriteTimeUtc(loopPath);
+
         string optionsPath = Path.Combine(mediaDir, "Options.json");
         var options = new PlaybackOptions();
         try
@@ -84,6 +94,49 @@ internal static class Program
         long nextBackgroundAttempt = 0;
         long backgroundMissingSince = 0;
         bool backgroundReady = false;
+
+        async void OptimizeLoop(Action onChanged)
+        {
+            if (optimizingLoop || importingLoop || !File.Exists(loopPath)) return;
+            static string Snapshot(FileInfo file) => file.Length + "/" + file.LastWriteTimeUtc.Ticks;
+            optimizingLoop = true;
+            onChanged();
+            string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".loop.tmp.mp4");
+            try
+            {
+                string original = Snapshot(new FileInfo(loopPath));
+                using (File.Create(pending)) { }
+                await LoopOptimizer.RunAsync(loopPath, pending, loopShutdown.Token);
+                if (loopShutdown.IsCancellationRequested) return;
+                if (Snapshot(new FileInfo(loopPath)) != original)
+                    throw new IOException("转换期间原视频发生变化，未替换。");
+                background?.Close();
+                File.Move(pending, optimizedLoopPath, true);
+                options.UseOriginalLoop = false;
+                options.StaticBackground = false;
+                lightPlaybackFailed = false;
+                SaveOptions();
+                failedTarget = 0;
+                nextBackgroundAttempt = 0;
+                Note("Light loop conversion completed");
+                Scan();
+            }
+            catch (OperationCanceledException) when (loopShutdown.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                Note("Light loop conversion failed: " + ex.GetType().Name);
+                if (!loopShutdown.IsCancellationRequested)
+                    System.Windows.MessageBox.Show(ex.Message, "未能优化背景视频");
+            }
+            finally
+            {
+                optimizingLoop = false;
+                try { File.Delete(pending); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                if (!loopShutdown.IsCancellationRequested) onChanged();
+            }
+        }
+
 
         void SaveOptions()
         {
@@ -127,25 +180,30 @@ internal static class Program
         }
         async void ChooseLoop(Action? onDone = null)
         {
+            if (optimizingLoop || importingLoop) return;
             using var pick = new Forms.OpenFileDialog { Filter = "MP4 视频|*.mp4", CheckFileExists = true };
             if (pick.ShowDialog() != Forms.DialogResult.OK) return;
             string sourceFile = pick.FileName;
+            importingLoop = true;
+            onDone?.Invoke();
             background?.Close();
             try
             {
+                if (string.Equals(Path.GetFullPath(sourceFile), loopPath, StringComparison.OrdinalIgnoreCase)) return;
+                File.Delete(optimizedLoopPath);
                 await System.Threading.Tasks.Task.Run(() =>
                 {
                     Directory.CreateDirectory(mediaDir);
-                    if (string.Equals(Path.GetFullPath(sourceFile), loopPath, StringComparison.OrdinalIgnoreCase)) return;
                     string pending = Path.Combine(mediaDir, Guid.NewGuid() + ".tmp");
                     try { File.Copy(sourceFile, pending); File.Move(pending, loopPath, true); }
                     finally { if (File.Exists(pending)) File.Delete(pending); }
                 });
                 failedTarget = 0;
-                onDone?.Invoke();
+                lightPlaybackFailed = false;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { System.Windows.MessageBox.Show(ex.Message, "无法保存背景视频"); }
+            finally { importingLoop = false; onDone?.Invoke(); }
         }
 
         const string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -175,10 +233,13 @@ internal static class Program
         Window? overlay = null;
         nint target = 0;
         bool initialized = false;
+        Grid? warmIntroScene = null;
         bool checking = false;
         bool ending = false;
         string? lastNotified = null;
-        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+        var idleScanInterval = TimeSpan.FromMilliseconds(1000);
+        var activeScanInterval = TimeSpan.FromMilliseconds(150);
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = idleScanInterval };
         long nextProcessRefresh = 0;
 
         void Note(string message)
@@ -473,19 +534,69 @@ internal static class Program
             AddRow(bgCard, "在 T3 窗口上显示动态背景", "静音悬浮且不拦截点击，其他窗口会正常遮挡",
                 MakeSwitch(options.Background, value => { options.Background = value; failedTarget = 0; if (!value) background?.Close(); SaveOptions(); }));
             AddDivider(bgCard);
+            var freezeSwitch = MakeSwitch(options.StaticBackground, value =>
+                {
+                    options.StaticBackground = value;
+                    failedTarget = 0;
+                    nextBackgroundAttempt = 0;
+                    background?.Close();
+                    SaveOptions();
+                    Scan();
+                });
+            AddRow(bgCard, "定格背景（省资源）", "保留背景画面，但不持续播放；不影响开屏动画", freezeSwitch);
+            AddDivider(bgCard);
             var bgStatus = new TextBlock();
-            void RefreshBg() => bgStatus.Text = File.Exists(loopPath) ? "当前：自定义循环 MP4" : "当前：内置星光背景";
-            RefreshBg();
-            var bgButtons = new StackPanel { Orientation = Orientation.Horizontal };
-            bgButtons.Children.Add(MakeButton("选择 MP4…", () => ChooseLoop(RefreshBg)));
-            bgButtons.Children.Add(MakeButton("恢复内置", () =>
+            Button? chooseLoopButton = null, resetLoopButton = null, optimizeLoopButton = null, swapLoopButton = null;
+            void RefreshBg()
             {
+                bool busy = optimizingLoop || importingLoop;
+                bool sourceExists = File.Exists(loopPath);
+                bool canSwap = HasLightLoop();
+                bgStatus.Text = optimizingLoop ? "正在生成省资源版，原片仍可播放…" : importingLoop ? "正在导入…"
+                    : !sourceExists ? "当前：内置星光背景"
+                    : canSwap && !options.UseOriginalLoop && !lightPlaybackFailed ? "当前：省资源循环视频"
+                    : "当前：原始循环视频";
+                freezeSwitch.IsChecked = options.StaticBackground;
+                if (chooseLoopButton is not null) chooseLoopButton.IsEnabled = !busy;
+                if (resetLoopButton is not null) resetLoopButton.IsEnabled = !busy && sourceExists;
+                if (optimizeLoopButton is not null) optimizeLoopButton.IsEnabled = !busy && sourceExists;
+                if (swapLoopButton is not null)
+                {
+                    swapLoopButton.IsEnabled = !busy && canSwap;
+                    swapLoopButton.Content = options.UseOriginalLoop || lightPlaybackFailed ? "用省资源版" : "用原片";
+                }
+            }
+            var bgButtons = new StackPanel { Orientation = Orientation.Horizontal };
+            chooseLoopButton = MakeButton("选择 MP4…", () => ChooseLoop(RefreshBg));
+            resetLoopButton = MakeButton("恢复内置", () =>
+            {
+                if (optimizingLoop || importingLoop) return;
                 background?.Close();
-                try { File.Delete(loopPath); }
+                try { File.Delete(loopPath); File.Delete(optimizedLoopPath); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { System.Windows.MessageBox.Show(ex.Message); }
                 failedTarget = 0; RefreshBg();
-            }));
+            });
+            bgButtons.Children.Add(chooseLoopButton);
+            bgButtons.Children.Add(resetLoopButton);
             AddRow(bgCard, "背景素材", null, bgButtons, bgStatus);
+            AddDivider(bgCard);
+            var loopActions = new StackPanel { Orientation = Orientation.Horizontal };
+            optimizeLoopButton = MakeButton("生成省资源版", () => OptimizeLoop(RefreshBg), primary: true);
+            swapLoopButton = MakeButton("用原片", () =>
+            {
+                options.UseOriginalLoop = !options.UseOriginalLoop && !lightPlaybackFailed;
+                lightPlaybackFailed = false;
+                background?.Close();
+                failedTarget = 0;
+                nextBackgroundAttempt = 0;
+                SaveOptions();
+                RefreshBg();
+                Scan();
+            });
+            loopActions.Children.Add(optimizeLoopButton);
+            loopActions.Children.Add(swapLoopButton);
+            AddRow(bgCard, "循环播放优化", "最多 720p / 24 帧，保留原片，不影响开屏", loopActions);
+            RefreshBg();
             AddDivider(bgCard);
             var alphaValue = new TextBlock { Text = $"{options.Opacity}%", FontSize = 12.5, Foreground = secondaryText, Width = 34, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             var slider = new Slider
@@ -556,6 +667,9 @@ internal static class Program
             backgroundMissingSince = 0;
             backgroundReady = false;
             MediaElement? video = null;
+            bool playingLight = !options.UseOriginalLoop && !lightPlaybackFailed && HasLightLoop();
+            bool staticBackground = options.StaticBackground;
+            bool frozen = false;
             var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
             var reveal = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(120) };
             void Reveal()
@@ -563,6 +677,12 @@ internal static class Program
                 reveal.Stop();
                 if (background != window) return;
                 backgroundReady = true;
+                if (staticBackground && video is not null)
+                {
+                    video.Pause();
+                    frozen = true;
+                    Note("Loop MP4 frozen in low-resource mode");
+                }
                 if (backgroundMissingSince == 0 && IsWindowVisible(hwnd) && !IsIconic(hwnd))
                     ApplyBackgroundAlpha(window);
             }
@@ -571,18 +691,40 @@ internal static class Program
             void Stars()
             {
                 timeout.Stop();
-                video?.Close();
+                var previousPlayer = video;
+                video = null;
+                previousPlayer?.Close();
                 card.Children.Clear();
                 var glow = new RadialGradientBrush(Color.FromRgb(119, 80, 255), Color.FromRgb(8, 13, 28))
                 { Center = new Point(.22, .35), GradientOrigin = new Point(.22, .35), RadiusX = .72, RadiusY = .85 };
                 card.Background = glow;
                 reveal.Start();
-                glow.BeginAnimation(RadialGradientBrush.CenterProperty,
-                    new PointAnimation(new Point(.22,.35), new Point(.72,.60), TimeSpan.FromSeconds(6))
-                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
-                glow.BeginAnimation(RadialGradientBrush.GradientOriginProperty,
-                    new PointAnimation(new Point(.22,.35), new Point(.72,.60), TimeSpan.FromSeconds(6))
-                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
+                if (!staticBackground)
+                {
+                    var shift = new PointAnimation(new Point(.22, .35), new Point(.72, .60), TimeSpan.FromSeconds(6))
+                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever };
+                    Timeline.SetDesiredFrameRate(shift, 24);
+                    glow.BeginAnimation(RadialGradientBrush.CenterProperty, shift);
+                    glow.BeginAnimation(RadialGradientBrush.GradientOriginProperty, shift);
+                }
+            }
+            void LoopFailed()
+            {
+                if (playingLight && video is not null)
+                {
+                    playingLight = false;
+                    lightPlaybackFailed = true;
+                    Note("Light loop playback failed; retrying original");
+                    reveal.Stop();
+                    timeout.Stop();
+                    video.Close();
+                    video.Source = new Uri(loopPath);
+                    timeout.Start();
+                    video.Play();
+                    return;
+                }
+                Note("Loop MP4 failed; using built-in background");
+                Stars();
             }
             if (File.Exists(loopPath))
             {
@@ -591,10 +733,24 @@ internal static class Program
                 video = player;
                 card.ClipToBounds = true;
                 card.Children.Add(player);
-                player.MediaOpened += (_, _) => { timeout.Stop(); reveal.Start(); };
-                player.MediaFailed += (_, _) => { Note("Loop MP4 failed; using built-in background"); Stars(); };
-                player.MediaEnded += (_, _) => { player.Position = TimeSpan.Zero; player.Play(); };
-                timeout.Tick += (_, _) => Stars();
+                player.MediaOpened += (_, _) =>
+                {
+                    if (video != player || background != window) return;
+                    timeout.Stop();
+                    reveal.Start();
+                };
+                player.MediaFailed += (_, _) =>
+                {
+                    if (video != player || background != window) return;
+                    LoopFailed();
+                };
+                player.MediaEnded += (_, _) =>
+                {
+                    if (video != player || background != window || frozen) return;
+                    player.Position = TimeSpan.Zero;
+                    player.Play();
+                };
+                timeout.Tick += (_, _) => LoopFailed();
             }
             else Stars();
 
@@ -634,7 +790,7 @@ internal static class Program
                 return;
             }
             Note("Background positioned; waiting for animation");
-            if (video is not null) { timeout.Start(); video.Source = new Uri(loopPath); video.Play(); }
+            if (video is not null) { timeout.Start(); video.Source = new Uri(playingLight ? optimizedLoopPath : loopPath); video.Play(); }
         }
 
         bool ApplyBackgroundAlpha(Window window)
@@ -671,11 +827,12 @@ internal static class Program
             return matching[pid] = value;
         }
 
-        void Scan()
+        void Scan(nint justShown = 0)
         {
             if (overlay is not null && target != 0 && !Position(overlay, target)) overlay.Close();
             var foreground = GetForegroundWindow();
             nint firstVisibleT3 = 0;
+            nint firstNewT3 = 0;
             live.Clear();
             var now = Environment.TickCount64;
             if (now >= nextProcessRefresh)
@@ -690,7 +847,11 @@ internal static class Program
                 if (Matches(pid))
                 {
                     live.Add((pid, hwnd));
-                    if (firstVisibleT3 == 0 && IsWindowVisible(hwnd) && !IsIconic(hwnd)) firstVisibleT3 = hwnd;
+                    if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+                    {
+                        if (firstVisibleT3 == 0) firstVisibleT3 = hwnd;
+                        if (firstNewT3 == 0 && !seen.Contains((pid, hwnd))) firstNewT3 = hwnd;
+                    }
                 }
                 return true;
             }, 0);
@@ -699,15 +860,24 @@ internal static class Program
             seen.RemoveWhere(x => !IsWindow(x.Item2) || GetWindowThreadProcessId(x.Item2, out uint actualPid) == 0 || actualPid != x.Item1);
             if (!initialized)
             {
+                firstNewT3 = 0;
                 seen.UnionWith(live);
                 initialized = true;
                 Note($"Companion {SoftwareUpdate.VersionText} ready; existing T3 windows: " + live.Count);
             }
             GetWindowThreadProcessId(foreground, out uint fgPid);
             var key = (fgPid, foreground);
-            nint candidate = live.Contains(key) && IsWindowVisible(foreground) && !IsIconic(foreground) ? foreground
+            bool foregroundIsT3 = live.Contains(key) && IsWindowVisible(foreground) && !IsIconic(foreground);
+            // Only intro selection prioritizes a new window; keep the proven background stacking policy.
+            nint candidate = foregroundIsT3 ? foreground
                 : background is not null && IsWindowVisible(backgroundTarget) && !IsIconic(backgroundTarget)
                     ? backgroundTarget : firstVisibleT3;
+            GetWindowThreadProcessId(justShown, out uint shownPid);
+            var shownKey = (shownPid, justShown);
+            nint introTarget = overlay is not null ? 0
+                : foregroundIsT3 && !seen.Contains(key) ? foreground
+                : live.Contains(shownKey) && !seen.Contains(shownKey) && IsWindowVisible(justShown) && !IsIconic(justShown) ? justShown
+                : firstNewT3;
             if (candidate != failedTarget) failedTarget = 0;
             if (background is { } activeBackground)
             {
@@ -739,28 +909,37 @@ internal static class Program
                 }
             }
             if (overlay is not null || candidate == 0) return;
-            GetWindowThreadProcessId(candidate, out uint pid);
-            if (seen.Add((pid, candidate)))
+            if (introTarget != 0 && GetWindowThreadProcessId(introTarget, out uint pid) != 0 &&
+                seen.Add((pid, introTarget)))
             {
                 if (options.OverrideMotion || SystemParameters.ClientAreaAnimation)
                 {
                     background?.Close();
-                    Note("T3 visible window detected");
-                    ShowOverlay(candidate);
+                    Note(justShown == introTarget ? "T3 window shown (Windows event)" : "T3 visible window detected (scan)");
+                    ShowOverlay(introTarget);
                     return;
                 }
                 Note("Auto playback skipped: Windows animation effects are disabled");
             }
-            if (options.Background && background is null && candidate != failedTarget && Environment.TickCount64 >= nextBackgroundAttempt)
+            if (options.Background && !importingLoop && background is null && candidate != failedTarget && Environment.TickCount64 >= nextBackgroundAttempt)
             {
                 nextBackgroundAttempt = Environment.TickCount64 + 1500;
                 ShowBackground(candidate);
             }
         }
 
+        void QueueIntroWarmup() => app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        {
+            if (!ending && warmIntroScene is null) warmIntroScene = (Grid)XamlReader.Parse(Scene);
+        });
+
         void ShowOverlay(nint hwnd)
         {
             bool preview = hwnd == 0;
+            long started = Environment.TickCount64;
+            var content = warmIntroScene ?? (Grid)XamlReader.Parse(Scene);
+            warmIntroScene = null;
+            QueueIntroWarmup();
             Note((preview ? "Manual preview" : "Startup playback") + (File.Exists(videoPath) ? ": MP4" : ": built-in animation"));
             var window = new Window
             {
@@ -769,9 +948,8 @@ internal static class Program
                 WindowStartupLocation = WindowStartupLocation.CenterScreen,
                 Width = 800, Height = 450,
                 Topmost = false, Background = System.Windows.Media.Brushes.Black,
-                Content = XamlReader.Parse(Scene), Title = "T3 Code 启动动画"
+                Content = content, Title = "T3 Code 启动动画"
             };
-            var content = (Grid)window.Content;
             overlay = window;
             target = hwnd;
             var end = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.3) };
@@ -834,7 +1012,7 @@ internal static class Program
                 {
                     if (!active) return;
                     timeout.Stop();
-                    Note("MP4 loaded");
+                    Note($"MP4 loaded (+{Environment.TickCount64 - started} ms from overlay request)");
                     limit.Start();
                 };
                 video.MediaFailed += (_, e) => { Note("MP4 playback failed, HRESULT 0x" + (e.ErrorException?.HResult ?? 0).ToString("X8")); Fallback(); };
@@ -887,10 +1065,42 @@ internal static class Program
         };
         nint foregroundHook = SetWinEventHook(0x0003, 0x0003, 0, foregroundHookProc, 0, 0, 0x0002);
 
+        // EVENT_OBJECT_SHOW for a top-level T3 window avoids waiting for the
+        // dispatcher polling tick. Limit the hook to real, unplayed app windows.
+        WinEventProc windowShownProc = (_, _, hwnd, idObject, idChild, _, _) =>
+        {
+            if (ending || !initialized || hwnd == 0 || idObject != 0 || idChild != 0 ||
+                !IsWindowVisible(hwnd) || IsIconic(hwnd) || GetAncestor(hwnd, 2) != hwnd || GetWindow(hwnd, 4) != 0)
+                return;
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (seen.Contains((pid, hwnd)) || !Matches(pid)) return;
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+            {
+                if (!ending && overlay is null && !seen.Contains((pid, hwnd))) Scan(hwnd);
+            });
+        };
+        nint windowShownHook = SetWinEventHook(0x8002, 0x8002, 0, windowShownProc, 0, 0, 0x0002);
+        if (windowShownHook == 0) Note("Window show hook unavailable; using polling");
+        QueueIntroWarmup();
+
         _ = System.Threading.Tasks.Task.Run(SoftwareUpdate.CleanupStaleStaging);
         Scan();
-        timer.Tick += (_, _) => { Scan(); if (showSignal.WaitOne(0)) OpenSettings(); };
+        // New-window detection is event-driven. Keep the rapid fallback only
+        // while a layer needs position tracking, or if the show hook failed.
+        void RefreshScanCadence()
+        {
+            var interval = windowShownHook == 0 || overlay is not null || background is not null
+                ? activeScanInterval : idleScanInterval;
+            if (timer.Interval != interval) timer.Interval = interval;
+        }
+        RefreshScanCadence();
+        timer.Tick += (_, _) => { Scan(); RefreshScanCadence(); };
         timer.Start();
+        var settingsWait = System.Threading.ThreadPool.RegisterWaitForSingleObject(showSignal, (_, _) =>
+        {
+            if (app.Dispatcher.HasShutdownStarted) return;
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => { if (!ending) OpenSettings(); });
+        }, null, System.Threading.Timeout.Infinite, executeOnlyOnce: false);
         app.Dispatcher.BeginInvoke(() =>
         {
             if (!Array.Exists(args, x => x == "--background" || x == "--exe")) OpenSettings();
@@ -900,7 +1110,10 @@ internal static class Program
         try { app.Run(); }
         finally
         {
+            settingsWait.Unregister(null);
             if (foregroundHook != 0) UnhookWinEvent(foregroundHook);
+            if (windowShownHook != 0) UnhookWinEvent(windowShownHook);
+            GC.KeepAlive(windowShownProc);
             GC.KeepAlive(foregroundHookProc);
             updates.Stop();
             timer.Stop();
@@ -912,6 +1125,8 @@ internal static class Program
     private sealed class PlaybackOptions
     {
         public bool Background { get; set; }
+        public bool StaticBackground { get; set; }
+        public bool UseOriginalLoop { get; set; }
         public string? UpdateSource { get; set; }
         public bool OverrideMotion { get; set; }
         public int Opacity { get; set; } = 18;
@@ -1036,6 +1251,7 @@ internal static class Program
     private delegate void WinEventProc(nint hook, uint eventType, nint hwnd, int idObject, int idChild, uint thread, uint time);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindow callback, nint data);
     [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
