@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ServiceManagement
 import UniformTypeIdentifiers
 
@@ -150,9 +151,13 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     private var alphaValueLabel: NSTextField?
     private var introStatusLabel: NSTextField?
     private var bgStatusLabel: NSTextField?
+    private var optimizeLoopButton: NSButton?
+    private var originalLoopButton: NSButton?
+    private var loopBusy = false
+    private var loopFallback = false
     private var updateSourceLabel: NSTextField?
     private var feed: URL? { SoftwareUpdate.feed(prefs.string(forKey: "UpdateSource") ?? "") }
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.1" }
 
     private var background: NSPanel?
     private var backgroundView: StartupVideoView?
@@ -172,13 +177,16 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     }
 
     private func choose(_ name: String) {
+        guard name != "Loop" || !loopBusy else { return }
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
         picker.allowedContentTypes = [.mpeg4Movie]
         guard picker.runModal() == .OK, let input = picker.url else { return }
         let url = location(name)
         guard input.standardizedFileURL != url.standardizedFileURL else { return }
+        if name == "Loop" { loopBusy = true; syncSettings() }
         Task {
+            defer { if name == "Loop" { loopBusy = false; syncSettings() } }
             do {
                 try await Task.detached(priority: .userInitiated) {
                     let fm = FileManager.default
@@ -187,8 +195,11 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
                     let temp = dir.appendingPathComponent(".\(name)-\(UUID().uuidString).tmp")
                     defer { try? fm.removeItem(at: temp) }
                     try fm.copyItem(at: input, to: temp)
-                    _ = try fm.replaceItemAt(url, withItemAt: temp)
+                    if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: temp) }
+                    else { try fm.moveItem(at: temp, to: url) }
+                    if name == "Loop" { try? fm.removeItem(at: dir.appendingPathComponent("Loop.Light.mp4")) }
                 }.value
+                if name == "Loop" { loopFallback = false }
                 closeBackground()
                 syncSettings()
             } catch {
@@ -316,7 +327,10 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         alphaSlider?.doubleValue = Double(pct)
         alphaValueLabel?.stringValue = "\(pct)%"
         introStatusLabel?.stringValue = clip("Intro") != nil ? "当前：自定义 MP4" : "当前：默认开屏动画"
-        bgStatusLabel?.stringValue = clip("Loop") != nil ? "当前：自定义循环 MP4" : "当前：内置星光背景"
+        bgStatusLabel?.stringValue = loopBusy ? "正在处理循环视频…" : useLightLoop ? "当前：省资源循环视频" : clip("Loop") != nil ? "当前：原始循环视频" : "当前：内置星光背景"
+        optimizeLoopButton?.isEnabled = !loopBusy && clip("Loop") != nil
+        originalLoopButton?.isEnabled = !loopBusy && validLightLoop
+        originalLoopButton?.title = useLightLoop ? "用原片" : "用省资源版"
         let src = (prefs.string(forKey: "UpdateSource") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         updateSourceLabel?.stringValue = src.isEmpty ? "未配置（已关闭自动检查）" : src
     }
@@ -809,6 +823,14 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         bgBtns.spacing = 6
         bgStatusLabel = addRow(to: bgCard, title: "背景素材", subtitle: "", trailing: bgBtns)
         addDivider(to: bgCard)
+        let optimize = makeButton("生成省资源版", #selector(optimizeLoop), primary: true)
+        let swap = makeButton("用原片", #selector(switchLoop))
+        optimizeLoopButton = optimize
+        originalLoopButton = swap
+        let loopButtons = NSStackView(views: [optimize, swap])
+        loopButtons.spacing = 6
+        addRow(to: bgCard, title: "循环播放优化", subtitle: "最多 720p / 24 帧，保留原片，不影响开屏", trailing: loopButtons)
+        addDivider(to: bgCard)
         let slider = NSSlider(value: Double(opacity * 100), minValue: 5, maxValue: 45, target: self, action: #selector(changeAlpha(_:)))
         slider.setAccessibilityLabel("背景不透明度")
         slider.widthAnchor.constraint(equalToConstant: 140).isActive = true
@@ -851,7 +873,86 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
     @objc private func chooseIntro() { choose("Intro") }
     @objc private func chooseLoop() { choose("Loop") }
     @objc private func resetIntro() { reset("Intro") }
-    @objc private func resetLoop() { reset("Loop") }
+    @objc private func resetLoop() {
+        guard !loopBusy else { return }
+        try? FileManager.default.removeItem(at: location("Loop.Light"))
+        loopFallback = false
+        reset("Loop")
+    }
+
+    private var validLightLoop: Bool {
+        guard let source = clip("Loop"), let light = clip("Loop.Light"),
+              let original = try? source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let generated = try? light.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+        return generated >= original
+    }
+    private var useLightLoop: Bool { validLightLoop && !loopFallback && !prefs.bool(forKey: "UseOriginalLoop") }
+
+    @objc private func switchLoop() {
+        guard !loopBusy, validLightLoop else { return }
+        prefs.set(useLightLoop, forKey: "UseOriginalLoop")
+        loopFallback = false
+        closeBackground()
+        syncSettings()
+        scheduleTick()
+    }
+
+    @objc private func optimizeLoop() {
+        guard !loopBusy, let source = clip("Loop") else { return }
+        let light = location("Loop.Light")
+        let temp = light.deletingLastPathComponent().appendingPathComponent(".light-" + UUID().uuidString + ".mp4")
+        loopBusy = true
+        syncSettings()
+        Task {
+            defer { loopBusy = false; syncSettings(); try? FileManager.default.removeItem(at: temp) }
+            do {
+                let identityKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+                let before = try source.resourceValues(forKeys: identityKeys)
+                let asset = AVURLAsset(url: source)
+                guard let track = try await asset.loadTracks(withMediaType: .video).first,
+                      let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1280x720),
+                      export.supportedFileTypes.contains(.mp4) else {
+                    throw NSError(domain: "T3Loop", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前视频无法生成省资源副本。"])
+                }
+                let rate = try await track.load(.nominalFrameRate)
+                _ = try await asset.load(.duration, .tracks)
+                let composition = AVMutableVideoComposition(propertiesOf: asset)
+                let cap = CMTime(value: 1, timescale: 24)
+                if rate > 24 || !composition.frameDuration.isNumeric || CMTimeCompare(composition.frameDuration, cap) < 0 {
+                    composition.frameDuration = cap
+                }
+                export.videoComposition = composition
+                export.outputURL = temp
+                export.outputFileType = .mp4
+                await export.export()
+                guard export.status == .completed else {
+                    throw export.error ?? NSError(domain: "T3Loop", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频转码失败，原片没有改变。"])
+                }
+                let result = AVURLAsset(url: temp)
+                guard let encoded = try await result.loadTracks(withMediaType: .video).first else {
+                    throw NSError(domain: "T3Loop", code: 3, userInfo: [NSLocalizedDescriptionKey: "转换结果没有视频轨。"])
+                }
+                let dimensions = try await encoded.load(.naturalSize)
+                let encodedRate = try await encoded.load(.nominalFrameRate)
+                guard max(dimensions.width, dimensions.height) <= 1280,
+                      min(dimensions.width, dimensions.height) <= 720,
+                      encodedRate <= 24.1 else {
+                    throw NSError(domain: "T3Loop", code: 4, userInfo: [NSLocalizedDescriptionKey: "转换结果超出省资源规格，原片没有改变。"])
+                }
+                let after = try URL(fileURLWithPath: source.path).resourceValues(forKeys: identityKeys)
+                guard before.contentModificationDate == after.contentModificationDate, before.fileSize == after.fileSize else {
+                    throw NSError(domain: "T3Loop", code: 5, userInfo: [NSLocalizedDescriptionKey: "转换期间原片有变化，请重试。"])
+                }
+                let fm = FileManager.default
+                closeBackground()
+                if fm.fileExists(atPath: light.path) { _ = try fm.replaceItemAt(light, withItemAt: temp) }
+                else { try fm.moveItem(at: temp, to: light) }
+                prefs.set(false, forKey: "UseOriginalLoop")
+                loopFallback = false
+                scheduleTick()
+            } catch { NSAlert(error: error).runModal() }
+        }
+    }
     private func reset(_ name: String) {
         guard let url = clip(name) else { return }
         do { try FileManager.default.removeItem(at: url); closeBackground(); syncSettings() }
@@ -894,7 +995,15 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
             if let player = backgroundView, case .failed = player.playbackState(at: ProcessInfo.processInfo.systemUptime) {
                 player.stop()
                 backgroundView = nil
-                background.contentView = StarsView(frame: rect)
+                if useLightLoop, let original = clip("Loop") {
+                    loopFallback = true
+                    syncSettings()
+                    let fallback = StartupVideoView(frame: rect, url: original, isMuted: true, loops: true)
+                    fallback.autoresizingMask = [.width, .height]
+                    background.contentView = fallback
+                    backgroundView = fallback
+                    fallback.play()
+                } else { background.contentView = StarsView(frame: rect) }
             }
             return
         }
@@ -907,7 +1016,7 @@ private final class Companion: NSObject, NSApplicationDelegate, NSMenuItemValida
         panel.isOpaque = false
         panel.alphaValue = opacity
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        if let url = clip("Loop") {
+        if let url = (useLightLoop ? clip("Loop.Light") : nil) ?? clip("Loop") {
             let player = StartupVideoView(frame: rect, url: url, isMuted: true, loops: true)
             player.autoresizingMask = [.width, .height]
             panel.contentView = player
